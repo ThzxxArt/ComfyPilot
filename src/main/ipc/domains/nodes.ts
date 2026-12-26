@@ -48,10 +48,33 @@ export function createNodeHandlers() {
         branch?: string
         instanceId?: string
       }) => {
-        const rec = await nodePackService.install({
-          ...opts,
-          instanceId: requireLocalTarget(opts.instanceId)
-        })
+        if (!opts || typeof opts !== 'object') throw new Error('Invalid install options')
+        const id = typeof opts.id === 'string' ? opts.id.trim() : ''
+        if (!id) throw new Error('Node pack install requires an id')
+        const source = opts.source
+        if (source !== 'registry' && source !== 'git' && source !== 'manager') {
+          throw new Error(`Unsupported node pack install source: ${String(source)}`)
+        }
+        const clean: {
+          id: string
+          version?: string
+          source: 'registry' | 'git' | 'manager'
+          url?: string
+          branch?: string
+          instanceId: string
+        } = { id, source, instanceId: requireLocalTarget(opts.instanceId) }
+        if (typeof opts.version === 'string' && opts.version.trim()) {
+          clean.version = opts.version.trim()
+        }
+        // Repository/url hints are only accepted for explicit git installs.
+        // Registry/manager installs resolve their transport from trusted
+        // Registry/Manager metadata inside the service (never IPC input).
+        if (source === 'git') {
+          if (typeof opts.url === 'string' && opts.url.trim()) clean.url = opts.url.trim()
+          if (typeof opts.branch === 'string' && opts.branch.trim())
+            clean.branch = opts.branch.trim()
+        }
+        const rec = await nodePackService.install(clean)
         const depsFailed = rec.issues?.some((i) => i.code === 'pip-failed')
         broadcastNotification({
           type: depsFailed ? 'warning' : 'success',
@@ -211,11 +234,18 @@ export function createNodeHandlers() {
         repository?: string
         instanceId?: string
       }): Promise<NodePackRecord> => {
+        if (!opts || typeof opts !== 'object') throw new Error('Invalid install options')
+        const id = typeof opts.id === 'string' ? opts.id.trim() : ''
+        if (!id) throw new Error('Node pack install requires an id')
         const rec = await nodePackService.install({
-          id: opts.id,
-          version: opts.version,
+          id,
+          version:
+            typeof opts.version === 'string' && opts.version.trim()
+              ? opts.version.trim()
+              : undefined,
           source: 'registry',
-          repository: opts.repository,
+          // Never forward renderer-supplied repository — service resolves the
+          // trusted Registry metadata itself.
           // 0.1.18 (regression): market.install used the unchecked sanitizer,
           // so the same button enforced the target differently per tab.
           instanceId: requireLocalTarget(opts.instanceId)

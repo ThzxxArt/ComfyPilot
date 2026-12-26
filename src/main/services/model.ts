@@ -17,7 +17,7 @@ import {
   mkdirSync,
   readFileSync
 } from 'fs'
-import { join, extname, basename, dirname, parse } from 'path'
+import { join, extname, basename, dirname, parse, resolve } from 'path'
 import { homedir } from 'os'
 import { load } from 'js-yaml'
 import type {
@@ -48,14 +48,23 @@ import {
   resolveInsideAnyRoot,
   assertSafeRelativeFilename,
   isSafeExternalUrl,
-  isPathInside,
-  realpathUnderAnyRoot
+  isPathInside
 } from './security'
 import { normalizeForCompare } from './security'
 import { pathCapabilities } from './pathCapability'
 import { LruCache } from './lru'
 
-const MODEL_EXT = new Set(['.safetensors', '.ckpt', '.pt', '.pth', '.bin', '.gguf', '.onnx'])
+const MODEL_EXT = new Set([
+  '.safetensors',
+  '.ckpt',
+  '.pt',
+  '.pt2',
+  '.pth',
+  '.sft',
+  '.bin',
+  '.gguf',
+  '.onnx'
+])
 
 /** RFC 6266 filename, including `filename*=UTF-8''…`. */
 export function filenameFromContentDisposition(header?: string | null): string | undefined {
@@ -430,6 +439,103 @@ function realpathSafe(p: string): string | null {
   }
 }
 
+/**
+ * Resolve a path to its real location, tolerating a not-yet-created tail.
+ * Existing paths (including symlinks) are resolved with realpathSync; a
+ * missing path resolves its nearest existing ancestor and re-appends the
+ * remaining segments. Broken symlinks return null (fail closed).
+ */
+function resolveRealPathLoose(p: string): string | null {
+  if (!p || p.includes('\0')) return null
+  const abs = resolve(p)
+  try {
+    return realpathSync(abs)
+  } catch {
+    /* may be missing or a broken symlink */
+  }
+  try {
+    lstatSync(abs)
+    // Something exists at the path but realpath failed: broken symlink.
+    return null
+  } catch {
+    /* truly missing — walk up to the nearest existing ancestor */
+  }
+  let current = dirname(abs)
+  const tail = [basename(abs)]
+  for (let i = 0; i < 64; i++) {
+    try {
+      const real = realpathSync(current)
+      return join(real, ...tail.reverse())
+    } catch {
+      const parent = dirname(current)
+      if (parent === current) return null
+      tail.push(basename(current))
+      current = parent
+    }
+  }
+  return null
+}
+
+/**
+ * Roots a model record may legitimately live under. Never trust a record's
+ * own `pathRoot` (it can be forged by a hand-edited/restored DB).
+ */
+export function trustedModelRoots(): string[] {
+  const settings = loadSettings()
+  let extra: string[] = []
+  try {
+    extra = parseExtraModelPaths(undefined, false, { modelOnly: true })
+  } catch {
+    /* malformed yaml / db not ready */
+  }
+  const instanceModels = loadInstanceConfigsSafe()
+    .map((c) => (c.path ? resolveEffectiveInstance(c).dirs.models : ''))
+    .filter(Boolean) as string[]
+  return [
+    // App-owned default download folder.
+    join(homedir(), 'Downloads', 'ComfyPilot'),
+    ...((settings.modelScanRoots || []) as string[]),
+    ...instanceModels,
+    ...extra,
+    ...pathCapabilities.rootsFor('write')
+  ].filter(Boolean) as string[]
+}
+
+/** Resolve target (or nearest existing ancestor) and require it under a real root. */
+function realpathInsideRoots(target: string, roots: string[]): string | null {
+  const realTarget = resolveRealPathLoose(target)
+  if (!realTarget) return null
+  for (const root of roots) {
+    if (!root) continue
+    const realRoot = resolveRealPathLoose(root)
+    if (!realRoot) continue
+    if (realTarget === realRoot || isPathInside(realTarget, realRoot)) return realTarget
+  }
+  return null
+}
+
+/**
+ * Gate for destructive model file operations (remove/move/batchRename).
+ * Requires a model extension and real-path containment inside trusted model
+ * roots, rejecting symlinks that escape (or broken links).
+ */
+export function assertTrustedModelPath(filePath: string): string {
+  const raw = String(filePath || '')
+  if (!raw || raw.includes('\0')) throw new Error(`Blocked model path: ${raw}`)
+  if (!MODEL_EXT.has(extname(raw).toLowerCase())) {
+    throw new Error(`Blocked non-model file operation: ${raw}`)
+  }
+  const roots = trustedModelRoots()
+  if (!resolveInsideAnyRoot(raw, roots)) {
+    throw new Error(`Blocked model path outside trusted model roots: ${raw}`)
+  }
+  const real = realpathInsideRoots(raw, roots)
+  if (!real) {
+    throw new Error(`Blocked symlinked model path outside trusted model roots: ${raw}`)
+  }
+  return real
+}
+
 export class ModelService extends EventEmitter {
   private downloads = new Map<string, DownloadTask>()
   private abortControllers = new Map<string, AbortController>()
@@ -494,25 +600,39 @@ export class ModelService extends EventEmitter {
 
   /** Allowed roots for user-supplied destDir (move/symlink/download). */
   private allowedDestRoots(): string[] {
-    const settings = loadSettings()
-    const instanceModels = loadInstanceConfigsSafe()
-      .map((c) => (c.path ? resolveEffectiveInstance(c).dirs.models : ''))
-      .filter(Boolean) as string[]
-    return [
-      // App-owned default download folder — NOT all of ~/Downloads.
-      join(homedir(), 'Downloads', 'ComfyPilot'),
-      ...settings.modelScanRoots,
-      ...instanceModels,
-      ...pathCapabilities.rootsFor('write')
-    ].filter(Boolean) as string[]
+    return trustedModelRoots()
   }
 
   private assertSafeDestDir(destDir: string): string {
     const roots = this.allowedDestRoots()
     const safe = resolveInsideAnyRoot(destDir, roots)
     if (!safe) throw new Error(`Blocked destination outside allowed model roots: ${destDir}`)
-    // An existing directory may be a symlink that points outside every root.
-    if (existsSync(safe) && !realpathUnderAnyRoot(safe, roots)) {
+    const resolvedSafe = resolve(safe)
+    const matchedRoot = roots
+      .filter(Boolean)
+      .map((r) => resolve(r))
+      .find((r) => resolvedSafe === r || isPathInside(resolvedSafe, r))
+    if (!matchedRoot) throw new Error(`Blocked destination outside allowed model roots: ${destDir}`)
+    // Reject any symlink component below the trusted root — including an
+    // existing destination symlink or a symlinked parent of a not-yet-created
+    // child directory. The root itself may be a symlink (user-configured).
+    let current = resolvedSafe
+    while (current !== matchedRoot) {
+      try {
+        if (lstatSync(current).isSymbolicLink()) {
+          throw new Error(`Blocked symlinked model destination: ${destDir}`)
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('Blocked symlinked')) throw err
+        /* component does not exist yet — keep walking up */
+      }
+      const parent = dirname(current)
+      if (parent === current) break
+      current = parent
+    }
+    // Resolve the nearest existing ancestor's real path and require it inside
+    // a real allowed root (catches symlinked parents escaping the root).
+    if (!realpathInsideRoots(safe, roots)) {
       throw new Error(`Blocked symlinked model destination: ${destDir}`)
     }
     return safe
@@ -808,13 +928,19 @@ export class ModelService extends EventEmitter {
     const models = listModels()
     const rec = models.find((m) => m.id === id)
     if (!rec) return false
-    if (deleteFile && existsSync(rec.path)) unlinkSync(rec.path)
+    if (deleteFile) {
+      // 0.2.7: never trust a DB/backup record's path for a destructive unlink.
+      assertTrustedModelPath(rec.path)
+      if (existsSync(rec.path)) unlinkSync(rec.path)
+    }
     return dbDeleteModel(id)
   }
 
   async move(id: string, destDir: string): Promise<ModelRecord> {
     const rec = listModels().find((m) => m.id === id)
     if (!rec) throw new Error('Model not found')
+    // 0.2.7: validate the source record before renaming/copying it.
+    assertTrustedModelPath(rec.path)
     const safeDest = this.assertSafeDestDir(destDir)
     mkdirSync(safeDest, { recursive: true })
     // 0.2.5 WP10: never trust a DB `fileName` for a write target.
@@ -1081,6 +1207,7 @@ export class ModelService extends EventEmitter {
       return false
     }
     if (!existsSync(filePath)) return fail('Download file missing after transfer')
+    const actualSize = statSync(filePath).size
     if (task.expectedSha256) {
       const actual = await sha256File(filePath)
       task.actualSha256 = actual
@@ -1089,6 +1216,10 @@ export class ModelService extends EventEmitter {
       }
       task.verified = 'sha256'
       return true
+    }
+    // Enforce a known total size before accepting an unhashed file.
+    if (task.totalBytes > 0 && actualSize !== task.totalBytes) {
+      return fail(`Download size mismatch: expected ${task.totalBytes} bytes, got ${actualSize}`)
     }
     // Companion checksum — ONLY trust bare-hash or `hash  filename` bodies from
     // hosts that publish them. An HTML error page containing some hex is NOT a checksum.
@@ -1123,9 +1254,11 @@ export class ModelService extends EventEmitter {
         }
       }
     } catch {
-      /* no usable sidecar — length check already applied */
+      /* no usable sidecar */
     }
-    task.verified = 'length'
+    // Only claim length verification when a known total size was enforced.
+    // DownloadTask.verified has no 'none' member; undefined means unverified.
+    task.verified = task.totalBytes > 0 ? 'length' : undefined
     return true
   }
 
@@ -1212,10 +1345,11 @@ export class ModelService extends EventEmitter {
     }
   }
 
-  private async runDownload(task: DownloadTask, resume = false): Promise<void> {
+  private async runDownload(task: DownloadTask, resume = false, retryDepth = 0): Promise<void> {
     if (this.cancelledIds.has(task.id)) {
       throw new Error('Download cancelled')
     }
+    if (task.status === 'paused' || task.status === 'cancelled') return
     if (this.abortControllers.has(task.id)) {
       throw new Error('Download already in progress')
     }
@@ -1249,8 +1383,21 @@ export class ModelService extends EventEmitter {
     }
     const controller = new AbortController()
     this.abortControllers.set(task.id, controller)
+    const releaseController = (): void => {
+      // Only remove OUR controller: a recursive clean retry installs a new one.
+      if (this.abortControllers.get(task.id) === controller) {
+        this.abortControllers.delete(task.id)
+      }
+    }
     const isCancelled = (): boolean =>
       controller.signal.aborted || this.downloads.get(task.id)?.status === 'cancelled'
+    const isCancelledStatus = (): boolean => task.status === 'cancelled'
+    // Fresh attempt: clear stale terminal state from a previous failure/retry.
+    task.error = undefined
+    task.finishedAt = undefined
+    task.verified = undefined
+    task.actualSha256 = undefined
+    task.speedBps = 0
     // Optional aria2 path (PLAN)
     const settings = loadSettings()
     if (settings.useAria2 && (settings.aria2Path || 'aria2c')) {
@@ -1279,8 +1426,21 @@ export class ModelService extends EventEmitter {
               this.emit('download', { ...task })
               return
             }
+            if (isCancelled()) {
+              if (isCancelledStatus()) {
+                try {
+                  if (existsSync(partPath)) unlinkSync(partPath)
+                } catch {
+                  /* ignore */
+                }
+              }
+              return
+            }
             renameSync(partPath, task.destPath)
             task.status = 'done'
+            task.error = undefined
+            task.finishedAt = Date.now()
+            task.speedBps = 0
           }
           upsertDownloadTask(task)
           this.emit('download', { ...task })
@@ -1329,26 +1489,83 @@ export class ModelService extends EventEmitter {
             timeoutMs: 30 * 60 * 1000,
             signal: controller.signal
           })
+
+      const retryClean = async (reason: string): Promise<void> => {
+        try {
+          await res.body?.cancel()
+        } catch {
+          /* ignore */
+        }
+        try {
+          if (existsSync(partPath)) unlinkSync(partPath)
+        } catch {
+          /* ignore */
+        }
+        task.resumedFrom = undefined
+        task.etag = undefined
+        task.lastModified = undefined
+        task.totalBytes = 0
+        task.receivedBytes = 0
+        task.verified = undefined
+        task.error = undefined
+        task.finishedAt = undefined
+        task.actualSha256 = undefined
+        releaseController()
+        if (retryDepth >= 1) throw new Error(reason)
+        return await this.runDownload(task, false, retryDepth + 1)
+      }
+
       // 416 Range Not Satisfiable → file already fully downloaded — MUST verify.
       if (resume && res.status === 416 && existsSync(partPath)) {
-        const ok = await this.verifyDownload(task, partPath)
-        if (!ok) {
-          // Corrupt leftover — wipe and fall through to a clean full download.
+        try {
+          await res.body?.cancel()
+        } catch {
+          /* ignore */
+        }
+        const rangeHeader = res.headers.get('content-range') || ''
+        const totalMatch =
+          rangeHeader.match(/bytes\s+\*\/(\d+)/i) || rangeHeader.match(/bytes\s+\d+-\d+\/(\d+)/i)
+        const headerTotal = totalMatch ? Number(totalMatch[1]) : 0
+        const changedSource =
+          headerTotal > 0 && task.totalBytes > 0 && headerTotal !== task.totalBytes
+        const knownTotal = headerTotal > 0 ? headerTotal : task.totalBytes > 0 ? task.totalBytes : 0
+        if (knownTotal > 0) task.totalBytes = knownTotal
+        let proof = false
+        if (task.expectedSha256) {
+          proof = await this.verifyDownload(task, partPath)
+        } else if (knownTotal > 0 && !changedSource) {
+          let partSize = -1
           try {
-            unlinkSync(partPath)
+            partSize = statSync(partPath).size
           } catch {
-            /* ignore */
+            partSize = -1
           }
-          // The controller is registered under this task id; drop it before the
-          // recursive clean run or it rejects itself as "already in progress".
-          this.abortControllers.delete(task.id)
-          return this.runDownload(task, false)
+          if (partSize === knownTotal) {
+            task.verified = 'length'
+            proof = true
+          }
+        }
+        if (!proof) {
+          console.warn(`[model] 416 resume rejected for ${task.fileName}: no valid size/hash proof`)
+          return await retryClean('HTTP 416: partial could not be verified')
+        }
+        if (isCancelled()) {
+          if (isCancelledStatus()) {
+            try {
+              if (existsSync(partPath)) unlinkSync(partPath)
+            } catch {
+              /* ignore */
+            }
+          }
+          return
         }
         renameSync(partPath, task.destPath)
         task.status = 'done'
+        task.error = undefined
         task.receivedBytes = statSync(task.destPath).size
         task.totalBytes = task.receivedBytes
         task.finishedAt = Date.now()
+        task.speedBps = 0
         upsertDownloadTask(task)
         this.emit('download', { ...task })
         return
@@ -1356,32 +1573,31 @@ export class ModelService extends EventEmitter {
       const isPartial = res.status === 206
       if (!res.ok && !isPartial) throw new Error(`HTTP ${res.status}`)
 
-      // 0.1.18 (WP1): a 206 is only meaningful when it starts exactly where the
-      // local partial ends. Proxies/CDNs and changed upstream files have been
-      // observed to answer `206` with a different window; appending it produced
-      // a file whose length matched and whose bytes were wrong.
-      if (isPartial && startByte > 0) {
+      // 0.1.18 (WP1) / 0.2.7: a 206 is only meaningful when it starts exactly
+      // where the local partial ends AND covers the rest of the file to EOF.
+      // Windowed/truncated or malformed ranges are rejected and retried clean.
+      let rangeTotal = 0
+      if (isPartial) {
         const range = res.headers.get('content-range') || ''
-        const m = range.match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/i)
+        const m = range.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i)
         const rangeStart = m ? Number(m[1]) : -1
-        const rangeTotal = m && m[3] !== '*' ? Number(m[3]) : 0
+        const rangeEnd = m ? Number(m[2]) : -1
+        rangeTotal = m && m[3] !== '*' ? Number(m[3]) : 0
+        const clHeader = res.headers.get('content-length')
+        const cl = clHeader != null && clHeader !== '' ? Number(clHeader) : NaN
         const changedSource =
           rangeTotal > 0 && task.totalBytes > 0 && rangeTotal !== task.totalBytes
-        if (rangeStart !== startByte || changedSource) {
-          // Cannot trust the partial bytes: drop them and take a clean 200.
-          try {
-            unlinkSync(partPath)
-          } catch {
-            /* ignore */
-          }
-          task.resumedFrom = undefined
-          task.etag = undefined
-          task.lastModified = undefined
+        const malformed = !m || rangeStart !== startByte || rangeEnd < rangeStart
+        const windowed =
+          rangeTotal > 0
+            ? rangeEnd + 1 !== rangeTotal
+            : !(Number.isFinite(cl) && cl > 0 && cl === rangeEnd - rangeStart + 1)
+        const lengthMismatch = Number.isFinite(cl) && (cl < 0 || cl !== rangeEnd - rangeStart + 1)
+        if (malformed || changedSource || windowed || lengthMismatch) {
           console.warn(
             `[model] resume rejected for ${task.fileName}: range=${range || 'missing'} expectedStart=${startByte}`
           )
-          this.abortControllers.delete(task.id)
-          return this.runDownload(task, false)
+          return await retryClean('Invalid partial response')
         }
       }
 
@@ -1397,26 +1613,58 @@ export class ModelService extends EventEmitter {
       if (lastModified) task.lastModified = lastModified
 
       const contentLength = Number(res.headers.get('content-length') || 0)
-      task.totalBytes = isPartial ? startByte + contentLength : contentLength || task.totalBytes
+      task.totalBytes = isPartial
+        ? rangeTotal > 0
+          ? rangeTotal
+          : startByte + contentLength
+        : contentLength || task.totalBytes
       task.receivedBytes = appendMode ? startByte : 0
       task.resumedFrom = appendMode ? startByte : undefined
 
       const mode = appendMode ? 'a' : 'w'
       const file = createWriteStream(partPath, { flags: mode as 'w' | 'a' })
+      let streamError: Error | null = null
+      let rejectStreamError: ((err: Error) => void) | null = null
+      const streamErrorPromise = new Promise<never>((_resolve, reject) => {
+        rejectStreamError = reject
+      })
+      streamErrorPromise.catch(() => undefined)
+      file.on('error', (err) => {
+        streamError = err
+        rejectStreamError?.(err)
+      })
       let streamClosed = false
       const closeStream = (): Promise<void> =>
         new Promise((resolve) => {
           if (streamClosed) return resolve()
           streamClosed = true
+          let settled = false
+          const done = (): void => {
+            if (!settled) {
+              settled = true
+              resolve()
+            }
+          }
           try {
-            file.end(() => resolve())
+            if (streamError || file.destroyed) {
+              try {
+                file.destroy()
+              } catch {
+                /* ignore */
+              }
+              done()
+              return
+            }
+            file.once('error', done)
+            file.once('close', done)
+            file.end(done)
           } catch {
             try {
               file.destroy()
             } catch {
               /* ignore */
             }
-            resolve()
+            done()
           }
         })
 
@@ -1430,12 +1678,15 @@ export class ModelService extends EventEmitter {
 
       try {
         while (true) {
-          const { done, value } = await reader.read()
+          const { done, value } = await Promise.race([reader.read(), streamErrorPromise])
           if (done) break
           // Honour stream backpressure — never queue chunks faster than disk drains.
-          await new Promise<void>((resolve, reject) => {
-            file.write(Buffer.from(value), (err) => (err ? reject(err) : resolve()))
-          })
+          await Promise.race([
+            new Promise<void>((resolve, reject) => {
+              file.write(Buffer.from(value), (err) => (err ? reject(err) : resolve()))
+            }),
+            streamErrorPromise
+          ])
           task.receivedBytes += value.byteLength
           windowBytes += value.byteLength
           const now = Date.now()
@@ -1456,7 +1707,16 @@ export class ModelService extends EventEmitter {
         await closeStream()
       }
 
-      if (isCancelled()) return
+      if (isCancelled()) {
+        if (isCancelledStatus()) {
+          try {
+            if (existsSync(partPath)) unlinkSync(partPath)
+          } catch {
+            /* ignore */
+          }
+        }
+        return
+      }
       // Integrity: Content-Length must match received bytes; optional SHA256.
       const finalSize = existsSync(partPath) ? statSync(partPath).size : task.receivedBytes
       if (task.totalBytes > 0 && finalSize !== task.totalBytes) {
@@ -1481,9 +1741,20 @@ export class ModelService extends EventEmitter {
         this.emit('download', { ...task })
         return
       }
+      if (isCancelled()) {
+        if (isCancelledStatus()) {
+          try {
+            if (existsSync(partPath)) unlinkSync(partPath)
+          } catch {
+            /* ignore */
+          }
+        }
+        return
+      }
       // Only a verified transfer becomes a model file.
       renameSync(partPath, task.destPath)
       task.status = 'done'
+      task.error = undefined
       task.finishedAt = Date.now()
       task.speedBps = 0
       upsertDownloadTask(task)
@@ -1503,12 +1774,13 @@ export class ModelService extends EventEmitter {
         } else {
           task.status = 'error'
           task.error = err instanceof Error ? err.message : String(err)
+          task.verified = undefined
         }
         task.finishedAt = Date.now()
         upsertDownloadTask(task)
       }
     } finally {
-      this.abortControllers.delete(task.id)
+      releaseController()
     }
     this.emit('download', { ...task })
   }
@@ -1618,7 +1890,7 @@ export class ModelService extends EventEmitter {
     const perFolder = new Map<string, FolderInfo>()
     let source: ModelReconcileResult['source'] = 'none'
 
-    const exp = await fetchJsonSafe(`${base}/experiment/models`, 6000)
+    const exp = await fetchJsonSafe(`${base}/api/experiment/models`, 6000)
     if (Array.isArray(exp)) {
       source = 'experiment'
       const entries = (exp as unknown[]).filter(
@@ -1634,7 +1906,9 @@ export class ModelService extends EventEmitter {
           const extensions = Array.isArray(entry.extensions)
             ? (entry.extensions as unknown[]).map((x) => String(x).toLowerCase())
             : []
-          const list = await fetchJsonSafe(`${base}/experiment/models/${encodeURIComponent(name)}`)
+          const list = await fetchJsonSafe(
+            `${base}/api/experiment/models/${encodeURIComponent(name)}`
+          )
           const names = Array.isArray(list)
             ? (list as Array<Record<string, unknown> | string>)
                 .map((x) =>
@@ -1646,7 +1920,7 @@ export class ModelService extends EventEmitter {
         })
       )
     } else {
-      const legacy = await fetchJsonSafe(`${base}/models`, 6000)
+      const legacy = await fetchJsonSafe(`${base}/api/models`, 6000)
       if (Array.isArray(legacy)) {
         source = 'legacy'
         await Promise.all(
@@ -1654,7 +1928,7 @@ export class ModelService extends EventEmitter {
             .map(String)
             .filter(Boolean)
             .map(async (name) => {
-              const list = await fetchJsonSafe(`${base}/models/${encodeURIComponent(name)}`)
+              const list = await fetchJsonSafe(`${base}/api/models/${encodeURIComponent(name)}`)
               const names = Array.isArray(list) ? (list as unknown[]).map(String) : []
               perFolder.set(name, { folders: [], extensions: [], names })
             })

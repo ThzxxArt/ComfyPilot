@@ -26,7 +26,8 @@ function probe(over: Partial<EnvProbe> = {}): EnvProbe {
     cudaVersion: '13.0',
     packages: [
       { name: 'sageattention', version: '1.0.6' },
-      { name: 'xformers', version: '0.0.36' }
+      { name: 'xformers', version: '0.0.36' },
+      { name: 'comfy-kitchen', version: '0.2.45' }
     ],
     ok: true,
     errors: [],
@@ -43,6 +44,7 @@ const selfTest: AttentionSelfTestResult = {
   cudaAvailable: true,
   sageattention: { installed: true, version: '2.2.0', ok: true },
   xformers: { installed: true, version: '0.0.36', ok: false, error: 'kernel boom' },
+  comfyKitchen: { installed: true, version: '0.2.45', ok: true },
   error: 'one package failed'
 }
 
@@ -83,15 +85,28 @@ describe('AttentionAccelerationCard (0.2.6)', () => {
     wrapper.unmount()
   })
 
-  it('emits launch-profile toggles for the active backend and xFormers', async () => {
+  it('emits launch-profile toggles for SageAttention, Comfy Kitchen and xFormers', async () => {
     const wrapper = mountCard()
     const switches = wrapper.findAllComponents(NSwitch)
-    expect(switches).toHaveLength(2)
+    expect(switches).toHaveLength(3)
+    expect(wrapper.text()).toContain('Comfy Kitchen')
     switches[0].vm.$emit('update:value', false)
     switches[1].vm.$emit('update:value', true)
+    switches[2].vm.$emit('update:value', true)
     await wrapper.vm.$nextTick()
     expect(wrapper.emitted('toggle-sage')?.[0]).toEqual([false])
+    expect(wrapper.emitted('toggle-ck')?.[0]).toEqual([true])
     expect(wrapper.emitted('toggle-xformers')?.[0]).toEqual([true])
+    wrapper.unmount()
+  })
+
+  it('keeps the Comfy Kitchen switch disabled when the package is absent', () => {
+    const wrapper = mountCard({
+      probe: probe({ packages: [{ name: 'sageattention', version: '2.2.0' }] })
+    })
+    const switches = wrapper.findAllComponents(NSwitch)
+    expect(switches[1].props('disabled')).toBe(true)
+    expect(wrapper.text()).toContain('Comfy Kitchen')
     wrapper.unmount()
   })
 
@@ -115,13 +130,14 @@ describe('AttentionAccelerationCard (0.2.6)', () => {
         ok: true,
         error: undefined,
         sageattention: { installed: true, version: '2.2.0', ok: true },
-        xformers: { installed: true, version: '0.0.36', ok: true }
+        xformers: { installed: true, version: '0.0.36', ok: true },
+        comfyKitchen: { installed: true, version: '0.2.45', ok: true }
       }
     })
     expect(passing.text()).toContain('—')
     expect(
       passing.findAll('.n-tag').filter((t) => t.text().includes('通过')).length
-    ).toBeGreaterThanOrEqual(2)
+    ).toBeGreaterThanOrEqual(3)
     passing.unmount()
   })
 

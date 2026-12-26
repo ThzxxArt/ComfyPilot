@@ -98,12 +98,12 @@ describe('monitor WS protocol (0.1.10)', () => {
     return { svc, ws: FakeWS.last!, events }
   }
 
-  it('negotiates supports_preview_metadata on open (first message)', async () => {
+  it('negotiates preview and progress-text metadata on open (first message)', async () => {
     const { ws } = await connect()
     expect(ws.sent).toHaveLength(1)
     expect(JSON.parse(ws.sent[0])).toEqual({
       type: 'feature_flags',
-      data: { supports_preview_metadata: true }
+      data: { supports_preview_metadata: true, supports_progress_text_metadata: true }
     })
   })
 

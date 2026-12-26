@@ -10,6 +10,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync
 } from 'fs'
 import { join, dirname, basename } from 'path'
@@ -140,9 +141,12 @@ async function freshMedia(): Promise<typeof import('../../src/main/services/medi
 }
 
 describe('media services', () => {
-  beforeAll(() => {
+  beforeAll(async () => {
     mkdirSync(join(ROOT, 'models'), { recursive: true })
     mkdirSync(join(ROOT, 'out'), { recursive: true })
+    // batchRename now requires model records to live under trusted model roots.
+    const db = await import('../../src/main/services/db')
+    db.saveSettings({ modelScanRoots: [join(ROOT, 'models')] })
   })
 
   beforeEach(() => {
@@ -558,6 +562,62 @@ describe('media services', () => {
 
       for (const id of ['rn-alpha', 'rn-beta', 'rn-gamma', 'rn-weird', 'rn-plain', 'rn-boom'])
         deleteModel(id)
+    })
+
+    it('rejects records outside trusted roots, non-model extensions and symlink escapes', async () => {
+      const media = await freshMedia()
+      const { upsertModel, deleteModel } = await import('../../src/main/services/db')
+      const outsideDir = join(ROOT, 'rename-outside')
+      mkdirSync(outsideDir, { recursive: true })
+      const outside = join(outsideDir, 'outside.safetensors')
+      writeFileSync(outside, 'keep')
+      upsertModel(
+        rec({
+          id: 'rn-outside',
+          name: 'outside',
+          fileName: 'outside.safetensors',
+          path: outside
+        })
+      )
+      let results = media.renameService.batchRename(['rn-outside'], 'renamed', false)
+      expect(results[0].ok).toBe(false)
+      expect(results[0].error).toMatch(/Blocked/)
+      expect(existsSync(outside)).toBe(true)
+      expect(existsSync(join(outsideDir, 'renamed.safetensors'))).toBe(false)
+
+      const notes = join(ROOT, 'models', 'rename-notes.txt')
+      writeFileSync(notes, 'keep')
+      upsertModel(rec({ id: 'rn-notes', name: 'notes', fileName: 'rename-notes.txt', path: notes }))
+      results = media.renameService.batchRename(['rn-notes'], 'renamed-notes', false)
+      expect(results[0].ok).toBe(false)
+      expect(results[0].error).toMatch(/non-model/)
+      expect(existsSync(notes)).toBe(true)
+
+      const link = join(ROOT, 'models', 'rename-link.safetensors')
+      let symlinksOk = true
+      try {
+        symlinkSync(outside, link, 'file')
+      } catch {
+        symlinksOk = false
+      }
+      if (symlinksOk) {
+        upsertModel(
+          rec({
+            id: 'rn-link',
+            name: 'link',
+            fileName: 'rename-link.safetensors',
+            path: link
+          })
+        )
+        results = media.renameService.batchRename(['rn-link'], 'renamed-link', false)
+        expect(results[0].ok).toBe(false)
+        expect(results[0].error).toMatch(/Blocked/)
+        expect(existsSync(link)).toBe(true)
+        expect(existsSync(outside)).toBe(true)
+        deleteModel('rn-link')
+      }
+      deleteModel('rn-outside')
+      deleteModel('rn-notes')
     })
 
     it('name longer than 120 chars is truncated by the sanitizer slice', async () => {

@@ -55,7 +55,9 @@ export async function probeEnv(ctx: InstanceServiceContext, id: string): Promise
       timeout: 20000
     })
     const list = JSON.parse(stdout.trim()) as Array<{ name: string; version: string }>
-    packages.push(...list.slice(0, 200))
+    // Return the complete list: the Attention card and diagnostics must see
+    // optional packages even in large environments (>200 packages).
+    packages.push(...list)
   } catch {
     /* optional */
   }

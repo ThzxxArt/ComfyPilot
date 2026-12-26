@@ -14,6 +14,15 @@ export function sanitizeId(id: string, fallback = ''): string {
   return cleaned
 }
 
+/** True when a single-line credential/config value contains C0 controls or DEL. */
+export function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
 /** Win32 reserved device names — must never be used as a file/folder segment. */
 const WIN_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i
 
@@ -665,6 +674,9 @@ export function assertSafeSettingsPatch(patch: Record<string, unknown>): void {
       if (proxy[key] !== undefined && typeof proxy[key] !== 'string') {
         throw new Error(`proxy.${key} must be a string`)
       }
+    }
+    if (typeof proxy.password === 'string' && hasControlCharacters(proxy.password)) {
+      throw new Error('proxy.password contains an illegal control character')
     }
     if (proxy.enabled !== undefined && typeof proxy.enabled !== 'boolean') {
       throw new Error('proxy.enabled must be a boolean')

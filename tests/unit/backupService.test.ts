@@ -620,11 +620,18 @@ describe('restore() path containment (0.1.18 P0)', () => {
     expect(existsSync(join(h.state.root, 'workflows', 'wf.json'))).toBe(false)
   })
 
-  it('aborts when the models list references an unknown path', async () => {
+  it('skips a model record whose path is outside trusted model roots', async () => {
     seedBackup('b-bad-model', { modelPath: join(tmpdir(), 'elsewhere', 'm.safetensors') })
     const svc = await freshBackup()
-    expect(Array.isArray(svc.list())).toBe(true)
-    expect(() => svc.restore('b-bad-model')).toThrow(/model/)
+    const preview = svc.preview('b-bad-model')
+    expect(preview.canRestore).toBe(true)
+    expect(preview.invalidPaths).toEqual([])
+    expect(preview.warnings.join(' ')).toMatch(/model M: .*skipped/)
+    const result = svc.restore('b-bad-model')
+    expect(result.ok).toBe(true)
+    expect(result.warnings.join(' ')).toMatch(/model M: .*skipped/)
+    // The untrusted model record is not persisted into the restored list.
+    expect(JSON.parse(readFileSync(join(h.state.root, 'models.jsonc'), 'utf-8'))).toEqual([])
   })
 
   it('sanitizes injected pythonPath / launchProfile / extraArgs from a backup', async () => {
@@ -1040,8 +1047,10 @@ describe('BackupService untrusted-input edge branches', () => {
     expect(warnings).toMatch(/remote bad-url: invalid base URL/)
     expect(warnings).toMatch(/remote ftp: invalid base URL/)
     expect(warnings).toMatch(/remote locked: API key is locked/)
-    expect(preview.invalidPaths.join(' ')).toContain('model evil')
-    expect(preview.canRestore).toBe(false)
+    expect(warnings).toMatch(/model evil: .*skipped/)
+    expect(warnings).toMatch(/model empty: .*skipped/)
+    expect(preview.invalidPaths).toEqual([])
+    expect(preview.canRestore).toBe(true)
   })
 
   it('remaps workflows without ids/duplicate ids/unsafe names and flags missing files', async () => {
@@ -1143,7 +1152,7 @@ describe('BackupService create/restore internals', () => {
     expect(String(manifest.notes || '')).toMatch(/missing|skipped/)
   })
 
-  it('preserves this machine credential origins and re-encrypts remote keys', async () => {
+  it('preserves this machine credential origins and never imports backup keys', async () => {
     h.state.remotes = [{ id: 'r1', baseUrl: 'https://same.example', apiKey: 'local-key' }]
     const dir = join(h.state.root, 'backups', 'b-remotes')
     mkdirSync(dir, { recursive: true })
@@ -1165,9 +1174,9 @@ describe('BackupService create/restore internals', () => {
     expect(Buffer.from(String(byId.get('r1')?.apiKey).slice(4), 'base64').toString()).toBe(
       'local-key'
     )
-    expect(Buffer.from(String(byId.get('r2')?.apiKey).slice(4), 'base64').toString()).toBe(
-      'new-key'
-    )
+    // 0.2.7 WP3: a backup-provided plaintext key is never used; a new remote
+    // is restored without a credential and must ask the user again.
+    expect(byId.get('r2')?.apiKey).toBe('')
     expect(byId.get('r2')?.credentialOrigin).toBe('https://new.example')
   })
 
@@ -1245,7 +1254,8 @@ describe('BackupService missing-field and path remap branches', () => {
     expect(text).toMatch(/snapshot \?: pack path outside roots/)
     expect(text).toMatch(/remote \?: invalid base URL/)
     expect(text).toMatch(/remote r: invalid base URL/)
-    expect(preview.invalidPaths.join('\n')).toContain('model ?')
+    expect(text).toMatch(/model \?: path outside this machine's trusted model roots/)
+    expect(preview.invalidPaths).toEqual([])
     expect(preview.workflowFiles).toHaveLength(3)
     expect(preview.workflowFiles.every((f: any) => String(f.target).endsWith('.json'))).toBe(true)
     expect(preview.workflowFiles.find((f: any) => f.id === 'wf-one')?.missing).toBe(false)
@@ -1274,5 +1284,303 @@ describe('BackupService create failure branches', () => {
       error = e
     }
     expect(String((error as Error)?.message || error)).toBeTruthy()
+  })
+})
+
+describe('BackupService WP3 security hardening', () => {
+  beforeEach(() => {
+    if (h.state.root) rmSync(h.state.root, { recursive: true, force: true })
+    h.state.root = mkdtempSync(join(tmpdir(), 'cp-backup-wp3-'))
+    h.state.backups = []
+    h.state.savedSettings = null
+    h.state.settings = { locale: 'zh-CN' }
+    h.state.instances = []
+    h.state.models = []
+    h.state.workflows = []
+    h.state.nodes = []
+    h.state.snaps = []
+    h.state.remotes = []
+    h.state.failNextReplace = ''
+    h.state.failReplaceTimes = 0
+    h.state.failNextInsert = false
+    h.state.onSaveSettings = null
+  })
+
+  async function restoreInstances(
+    id: string,
+    rows: Array<Record<string, unknown>>
+  ): Promise<{ result: Record<string, unknown>; saved: Array<Record<string, unknown>> }> {
+    const dir = join(h.state.root, 'backups', id)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'settings.json'), '{}')
+    writeFileSync(join(dir, 'instances.json'), JSON.stringify(rows))
+    const svc = await freshBackup()
+    const result = svc.restore(id) as unknown as Record<string, unknown>
+    const saved = JSON.parse(readFileSync(join(h.state.root, 'instances.jsonc'), 'utf-8')) as Array<
+      Record<string, unknown>
+    >
+    return { result, saved }
+  }
+
+  it('rejects bare commands, lookalike paths and control chars but keeps anchored real interpreters', async () => {
+    const inst = join(h.state.root, 'ComfyUI')
+    mkdirSync(join(inst, 'python_embeded'), { recursive: true })
+    mkdirSync(join(inst, '.venv', 'bin'), { recursive: true })
+    const accepted: Record<string, string> = {
+      usrBin: '/usr/bin/python3',
+      usrLocal: '/usr/local/bin/python3.13',
+      optConda: '/opt/conda/bin/python',
+      optHomebrew: '/opt/homebrew/bin/python3',
+      homeAnaconda: '/home/me/anaconda3/bin/python',
+      homeCondaEnv: '/home/me/miniconda3/envs/py/bin/python3.11',
+      rootConda: '/root/miniforge3/bin/python',
+      framework: '/Library/Frameworks/Python.framework/Versions/3.13/bin/python3',
+      winSystem: 'C:\\Windows\\System32\\python.exe',
+      winProgramFiles: 'C:\\Program Files\\Python313\\python.exe',
+      winAppData: 'C:\\Users\\me\\AppData\\Local\\Programs\\Python\\Python313\\python.exe',
+      winUserConda: 'C:\\Users\\me\\miniconda3\\python.exe',
+      winProgramData: 'C:\\ProgramData\\Anaconda3\\envs\\x\\python.exe',
+      embedded: join(inst, 'python_embeded', 'python.exe'),
+      venv: join(inst, '.venv', 'bin', 'python3')
+    }
+    const rejected: Record<string, string> = {
+      cmd: 'cmd',
+      powershell: 'powershell',
+      evil: 'evil',
+      barePython: 'python',
+      barePython3: 'python3',
+      barePythonExe: 'python.exe',
+      relativeDot: './python',
+      relativeBin: 'bin/python3',
+      driveRelative: 'C:python.exe',
+      tmpLookalike: join(tmpdir(), 'cp-evil', 'python', 'python.exe'),
+      tmpUsrLookalike: join(tmpdir(), 'cp-evil', 'usr', 'bin', 'python3'),
+      fakeProgramFiles: 'C:\\Program Files\\Evil\\python.exe',
+      fakeUsers: 'C:\\Users\\me\\evil\\python.exe',
+      nestedInInstance: join(inst, 'custom_nodes', 'python', 'python.exe'),
+      badExtension: '/usr/bin/payload.exe',
+      traversal: '/usr/bin/../tmp/evil/python3',
+      newline: '/usr/bin/python3\n',
+      nul: '/usr/bin/python3\0',
+      cr: '/usr/bin/python3\r--evil',
+      tab: '/usr/bin/python3\t'
+    }
+    const rows = [
+      ...Object.entries(accepted).map(([id, pythonPath]) => ({
+        id,
+        name: id,
+        path: id === 'embedded' || id === 'venv' ? inst : h.state.root,
+        pythonPath
+      })),
+      ...Object.entries(rejected).map(([id, pythonPath]) => ({
+        id,
+        name: id,
+        path: id === 'nestedInInstance' ? inst : h.state.root,
+        pythonPath
+      }))
+    ]
+    const { result, saved } = await restoreInstances('b-python-matrix', rows)
+    expect(result.ok).toBe(true)
+    const warnings = String(result.warnings)
+    expect(warnings).toMatch(/pythonPath rejected/)
+    const byId = new Map(saved.map((r) => [String(r.id), r]))
+    for (const [id, value] of Object.entries(accepted)) {
+      expect(byId.get(id)?.pythonPath, id).toBe(value)
+    }
+    for (const id of Object.keys(rejected)) {
+      expect(byId.get(id)?.pythonPath, id).toBe('')
+    }
+  })
+
+  it('restores new 0.2.7 launch profile fields and ignores unknown ones', async () => {
+    const dir = join(h.state.root, 'backups', 'b-profile-027')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'settings.json'), '{}')
+    writeFileSync(
+      join(dir, 'instances.json'),
+      JSON.stringify([
+        {
+          id: 'p1',
+          name: 'P1',
+          path: h.state.root,
+          launchProfile: {
+            cacheRam: 4,
+            cacheRamInactive: 8,
+            maxConcurrentWorkflows: 2,
+            unknownProfileKey: 1
+          }
+        }
+      ])
+    )
+    const svc = await freshBackup()
+    const result = svc.restore('b-profile-027')
+    expect(result.ok).toBe(true)
+    expect(result.warnings.join('\n')).toMatch(/unknownProfileKey/)
+    const rows = JSON.parse(readFileSync(join(h.state.root, 'instances.jsonc'), 'utf-8')) as Array<
+      Record<string, unknown>
+    >
+    expect(rows[0].launchProfile).toEqual({
+      cacheRam: 4,
+      cacheRamInactive: 8,
+      maxConcurrentWorkflows: 2
+    })
+  })
+
+  it('validates restored models against local trusted roots and allowed extensions only', async () => {
+    const trustedRoot = mkdtempSync(join(tmpdir(), 'cp-model-trusted-'))
+    const claimedRoot = mkdtempSync(join(tmpdir(), 'cp-model-claimed-'))
+    const instRoot = join(h.state.root, 'ComfyUI')
+    mkdirSync(join(instRoot, 'models'), { recursive: true })
+    try {
+      h.state.settings = {
+        locale: 'zh-CN',
+        modelScanRoots: [trustedRoot]
+      } as typeof h.state.settings
+      h.state.instances = [{ id: 'i1', name: 'I', path: instRoot }]
+      writeFileSync(join(claimedRoot, 'evil.safetensors'), 'model')
+      const dir = join(h.state.root, 'backups', 'b-model-roots')
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(
+        join(dir, 'settings.json'),
+        JSON.stringify({ locale: 'en-US', modelScanRoots: [claimedRoot] })
+      )
+      writeFileSync(
+        join(dir, 'model-manifest.json'),
+        JSON.stringify([
+          { id: 'ok-settings', name: 'Settings', path: join(trustedRoot, 'ok.safetensors') },
+          { id: 'ok-instance', name: 'Instance', path: join(instRoot, 'models', 'ok.bin') },
+          { id: 'ok-userdata', name: 'Userdata', path: join(h.state.root, 'ok.pt2') },
+          { id: 'bad-claimed', name: 'Claimed', path: join(claimedRoot, 'evil.safetensors') },
+          { id: 'bad-ext', name: 'BadExt', path: join(trustedRoot, 'main.py') },
+          {
+            id: 'bad-traversal',
+            name: 'Traversal',
+            path: `${trustedRoot}/../outside.safetensors`
+          },
+          { id: 'bad-etc', name: 'Etc', path: '/etc/passwd' },
+          { id: 'bad-empty', name: 'Empty' }
+        ])
+      )
+      const svc = await freshBackup()
+      const preview = svc.preview('b-model-roots')
+      expect(preview.invalidPaths).toEqual([])
+      expect(preview.canRestore).toBe(true)
+      const warnings = preview.warnings.join('\n')
+      expect(warnings).toMatch(/model Claimed: .*skipped/)
+      expect(warnings).toMatch(/model BadExt: .*skipped/)
+      expect(warnings).toMatch(/model Traversal: .*skipped/)
+      expect(warnings).toMatch(/model Etc: .*skipped/)
+      expect(warnings).toMatch(/model Empty: .*skipped/)
+
+      const result = svc.restore('b-model-roots')
+      expect(result.ok).toBe(true)
+      const models = JSON.parse(readFileSync(join(h.state.root, 'models.jsonc'), 'utf-8')) as Array<
+        Record<string, unknown>
+      >
+      expect(models.map((m) => m.id).sort()).toEqual(['ok-instance', 'ok-settings', 'ok-userdata'])
+      // Backup scan roots are restored as settings data only (still not trusted
+      // for model validation; the untrusted model file is not deleted/moved).
+      expect((h.state.savedSettings as Record<string, unknown>).modelScanRoots).toEqual([
+        claimedRoot
+      ])
+      expect(existsSync(join(claimedRoot, 'evil.safetensors'))).toBe(true)
+    } finally {
+      rmSync(trustedRoot, { recursive: true, force: true })
+      rmSync(claimedRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('never imports backup remote apiKeys and whitelists remote fields', async () => {
+    h.state.remotes = [
+      { id: 'r-same', name: 'Same', baseUrl: 'https://same.example', apiKey: 'local-secret' },
+      { id: 'r-diff', name: 'Diff', baseUrl: 'https://local.example', apiKey: 'local-other' }
+    ]
+    const dir = join(h.state.root, 'backups', 'b-remote-wp3')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'settings.json'), '{}')
+    writeFileSync(
+      join(dir, 'remote-instances.json'),
+      JSON.stringify([
+        {
+          id: 'r-same',
+          name: 'Same',
+          label: 'SameLabel',
+          enabled: true,
+          baseUrl: 'https://same.example/',
+          apiKey: 'attacker-same',
+          executable: '/bin/sh'
+        },
+        {
+          id: 'r-diff',
+          name: 'Diff',
+          baseUrl: 'https://changed.example',
+          apiKey: 'attacker-diff',
+          credentialOrigin: 'https://local.example'
+        },
+        {
+          id: 'r-new',
+          name: 'New',
+          baseUrl: 'https://new.example',
+          apiKey: 'attacker-new',
+          apiKeyLocked: true,
+          credentialOrigin: 'https://evil.example',
+          executable: 'powershell'
+        }
+      ])
+    )
+    const svc = await freshBackup()
+    const result = svc.restore('b-remote-wp3', { sections: ['remotes'] })
+    expect(result.ok).toBe(true)
+    const saved = JSON.parse(
+      readFileSync(join(h.state.root, 'remote_instances.jsonc'), 'utf-8')
+    ) as Array<Record<string, unknown>>
+    const byId = new Map(saved.map((r) => [String(r.id), r]))
+    expect(byId.get('r-same')?.apiKey).toMatch(/^enc:/)
+    expect(Buffer.from(String(byId.get('r-same')?.apiKey).slice(4), 'base64').toString()).toBe(
+      'local-secret'
+    )
+    expect(byId.get('r-same')?.credentialOrigin).toBe('https://same.example')
+    expect(byId.get('r-diff')?.apiKey).toBe('')
+    expect(byId.get('r-diff')?.credentialOrigin).toBe('https://changed.example')
+    expect(byId.get('r-new')?.apiKey).toBe('')
+    expect(byId.get('r-new')?.credentialOrigin).toBe('https://new.example')
+    for (const row of saved) {
+      expect(row.executable).toBeUndefined()
+      expect(row.apiKeyLocked).toBeUndefined()
+      expect(row.credentialOrigin).not.toBe('https://evil.example')
+    }
+    expect(Object.keys(byId.get('r-same') || {}).sort()).toEqual([
+      'apiKey',
+      'baseUrl',
+      'credentialOrigin',
+      'enabled',
+      'id',
+      'label',
+      'name'
+    ])
+  })
+
+  it('does not treat backup modelScanRoots as trusted roots for instances/node packs', async () => {
+    const claimedRoot = mkdtempSync(join(tmpdir(), 'cp-claimed-root-'))
+    try {
+      const dir = join(h.state.root, 'backups', 'b-claimed-roots')
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'settings.json'), JSON.stringify({ modelScanRoots: [claimedRoot] }))
+      writeFileSync(
+        join(dir, 'node-packs.json'),
+        JSON.stringify([{ id: 'n1', name: 'N', path: join(claimedRoot, 'pack') }])
+      )
+      writeFileSync(
+        join(dir, 'instances.json'),
+        JSON.stringify([{ id: 'i1', name: 'I', path: claimedRoot }])
+      )
+      const svc = await freshBackup()
+      const preview = svc.preview('b-claimed-roots')
+      expect(preview.invalidPaths.join(' ')).toContain(claimedRoot)
+      expect(preview.warnings.join('\n')).toMatch(/node pack N: path outside roots — skipped/)
+      expect(preview.canRestore).toBe(false)
+    } finally {
+      rmSync(claimedRoot, { recursive: true, force: true })
+    }
   })
 })

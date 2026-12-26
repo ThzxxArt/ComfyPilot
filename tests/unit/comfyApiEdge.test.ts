@@ -36,7 +36,7 @@ describe('ComfyApiClient edge branches', () => {
     h.handler = () => res({ ok: true })
     const noAuth = new ComfyApiClient('http://x/')
     await noAuth.systemStats()
-    expect(h.calls[0].url).toBe('http://x/system_stats')
+    expect(h.calls[0].url).toBe('http://x/api/system_stats')
     expect(h.calls[0].init).toEqual({ signal: expect.anything() })
 
     h.calls = []
@@ -46,6 +46,28 @@ describe('ComfyApiClient edge branches', () => {
     await auth.queuePrompt({ a: 1 }, 'cid')
     expect(h.calls[0].init.headers.Authorization).toBe('Bearer t')
     expect(h.calls[0].init.headers['Content-Type']).toBe('application/json')
+  })
+
+  it('uses the /api prefix for every ComfyUI REST route (0.50 deprecation)', async () => {
+    h.handler = () => res({})
+    const c = new ComfyApiClient('http://x')
+    await c.systemStats()
+    await c.queueState()
+    await c.queuePrompt({}, 'cid')
+    await c.history()
+    await c.historyItem('p')
+    await c.clearQueue()
+    await c.interrupt()
+    await c.freeMemory()
+    await c.jobsList()
+    await c.jobsCancel(['j'])
+    await c.defaultWorkflow()
+    const urls = h.calls.map((x) => x.url)
+    expect(urls.length).toBeGreaterThanOrEqual(10)
+    for (const url of urls) {
+      expect(url.startsWith('http://x/api/')).toBe(true)
+      expect(url).not.toContain('/api/api/')
+    }
   })
 
   it('reads system stats and tolerates HTTP/network failures', async () => {

@@ -1,30 +1,35 @@
 /**
- * Fixed Python self-test for the optional attention accelerators (0.2.6).
+ * Fixed Python self-test for the optional attention accelerators (0.2.6+).
  *
  * The renderer never supplies code or arguments to this script: it is a
  * constant, and the main process only chooses the instance's interpreter. The
  * test goes beyond `import sageattention`: it verifies the package version and
  * runs a tiny CUDA attention kernel, so a wheel that imports but crashes on
- * this GPU is reported as failed instead of silently enabled.
+ * this GPU is reported as failed instead of silently enabled. 0.2.7 adds Comfy
+ * Kitchen (INT8 attention) and distinguishes "not installed" from "installed
+ * but import failed".
  */
 import type { AttentionSelfTestPackage, AttentionSelfTestResult } from './types'
 
 export const ATTENTION_SELF_TEST_SCRIPT = `
-import json, sys
+import importlib, importlib.metadata, json, sys
 
-def package_info(name):
+def package_info(dist_name, import_name=None):
+    import_name = import_name or dist_name
+    version = ""
+    has_dist = False
     try:
-        import importlib, importlib.metadata
-        importlib.import_module(name)
-        try:
-            version = importlib.metadata.version(name)
-        except Exception:
-            version = ""
+        version = importlib.metadata.version(dist_name)
+        has_dist = True
+    except Exception:
+        pass
+    try:
+        importlib.import_module(import_name)
         return {"installed": True, "version": version, "ok": True, "error": ""}
     except Exception as e:
         return {
-            "installed": False,
-            "version": "",
+            "installed": has_dist,
+            "version": version,
             "ok": False,
             "error": type(e).__name__ + ": " + str(e),
         }
@@ -35,6 +40,7 @@ out = {
     "cudaAvailable": False,
     "sageattention": package_info("sageattention"),
     "xformers": package_info("xformers"),
+    "comfyKitchen": package_info("comfy-kitchen", "comfy_kitchen"),
 }
 
 try:
@@ -77,19 +83,36 @@ if out.get("cudaAvailable"):
             except Exception as e:
                 out["xformers"]["ok"] = False
                 out["xformers"]["error"] = "kernel: " + type(e).__name__ + ": " + str(e)
+        if out["comfyKitchen"]["installed"]:
+            try:
+                import comfy_kitchen as ck
+                if not hasattr(ck, "int8_attention") or not hasattr(ck, "int8_attention_is_available"):
+                    raise RuntimeError("comfy_kitchen has no int8 attention API")
+                if not ck.int8_attention_is_available():
+                    raise RuntimeError("INT8 attention kernel is unavailable on this device")
+                qc = q.permute(0, 2, 1, 3).contiguous()
+                kc = k.permute(0, 2, 1, 3).contiguous()
+                vc = v.permute(0, 2, 1, 3).contiguous()
+                o = ck.int8_attention(qc, kc, vc)
+                torch.cuda.synchronize()
+                out["comfyKitchen"]["ok"] = bool(torch.isfinite(o).all())
+                if not out["comfyKitchen"]["ok"]:
+                    out["comfyKitchen"]["error"] = "non-finite output"
+            except Exception as e:
+                out["comfyKitchen"]["ok"] = False
+                out["comfyKitchen"]["error"] = "kernel: " + type(e).__name__ + ": " + str(e)
     except Exception as e:
         out["ok"] = False
         out["error"] = "kernel setup: " + type(e).__name__ + ": " + str(e)
 else:
-    for key in ("sageattention", "xformers"):
+    for key in ("sageattention", "xformers", "comfyKitchen"):
         if out[key]["installed"]:
             out[key]["ok"] = False
             out[key]["error"] = "CUDA unavailable; kernel not tested"
 
-if not out["sageattention"]["ok"] and out["sageattention"]["installed"]:
-    out["ok"] = False
-if not out["xformers"]["ok"] and out["xformers"]["installed"]:
-    out["ok"] = False
+for key in ("sageattention", "xformers", "comfyKitchen"):
+    if out[key]["installed"] and not out[key]["ok"]:
+        out["ok"] = False
 
 print(json.dumps(out))
 `
@@ -122,6 +145,7 @@ export function emptyAttentionSelfTest(
     cudaAvailable: false,
     sageattention: { installed: false, ok: false, error },
     xformers: { installed: false, ok: false, error },
+    comfyKitchen: { installed: false, ok: false, error },
     error
   }
 }
@@ -158,6 +182,7 @@ export function parseAttentionSelfTest(
     cudaAvailable: Boolean(raw.cudaAvailable),
     sageattention: packageResult(raw.sageattention),
     xformers: packageResult(raw.xformers),
+    comfyKitchen: packageResult(raw.comfyKitchen),
     error: text(raw.error) || fallbackError
   }
 }

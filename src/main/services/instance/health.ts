@@ -15,6 +15,7 @@ import { DEFAULT_HEALTH_RECOVERY_POLICY } from '@shared/types'
 import { resolveEffectiveInstance } from '@shared/instanceLayout'
 import { loadInstanceConfigs, loadSettings, logsDir } from '../db'
 import { monitorService } from '../monitor'
+import { isChildAlive } from './liveness'
 import type { InstanceServiceContext, RuntimeEntry } from './types'
 
 export interface HealthFacts {
@@ -227,7 +228,12 @@ export class InstanceHealthService extends EventEmitter {
         .catch(() => undefined)
         .finally(() => {
           const rt = this.ctx?.runtimes.get(instanceId)
-          if (rt && (rt.status === 'running' || rt.status === 'starting' || rt.process)) {
+          if (
+            rt &&
+            (rt.status === 'running' ||
+              rt.status === 'starting' ||
+              (rt.process && isChildAlive(rt.process)))
+          ) {
             this.schedule(instanceId, entry, 0)
           } else {
             // Stopped instances stay on a slow poll so a manual start is
@@ -303,9 +309,11 @@ export class InstanceHealthService extends EventEmitter {
     // grey `stopped` health badge (0.2.5 WP2).
     const adoptedExternalAlive =
       rt !== undefined && !rt.managed && rt.ready === true && rt.status === 'running'
+    // A live child handle is authoritative: a signal-killed child leaves
+    // exitCode null (0.2.7 WP4). Fall back to the ledger PID only when no
+    // handle exists (e.g. an adopted owned process).
     const processAlive =
-      adoptedExternalAlive ||
-      Boolean((rt?.process && rt.process.exitCode === null) || pidAlive(rt?.pid))
+      adoptedExternalAlive || (rt?.process ? isChildAlive(rt.process) : pidAlive(rt?.pid))
     if (!processAlive) {
       const state: HealthState = rt?.status === 'starting' ? 'suspect' : 'stopped'
       return {
@@ -331,7 +339,7 @@ export class InstanceHealthService extends EventEmitter {
     const [stats, queue, portListening] = await Promise.all([
       (async () => {
         try {
-          const res = await fetch(`${effective.url}/system_stats`, { signal: timeout })
+          const res = await fetch(`${effective.url}/api/system_stats`, { signal: timeout })
           return res.ok ? res : null
         } catch {
           return null
@@ -339,7 +347,7 @@ export class InstanceHealthService extends EventEmitter {
       })(),
       (async () => {
         try {
-          const res = await fetch(`${effective.url}/queue`, { signal: timeout })
+          const res = await fetch(`${effective.url}/api/queue`, { signal: timeout })
           if (!res.ok) return null
           return (await res.json()) as {
             queue_running?: unknown[]

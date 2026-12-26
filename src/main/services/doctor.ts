@@ -46,7 +46,7 @@ function isPortInUse(port: number): Promise<boolean> {
 /** True when a ComfyUI API answers on 127.0.0.1:port (i.e. it is our own app, not a conflict). */
 async function isComfyListening(port: number): Promise<boolean> {
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/system_stats`, {
+    const res = await fetch(`http://127.0.0.1:${port}/api/system_stats`, {
       signal: AbortSignal.timeout(1500)
     })
     if (!res.ok) return false

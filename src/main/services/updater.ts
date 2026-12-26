@@ -32,7 +32,7 @@ import {
   cpSync,
   createWriteStream
 } from 'fs'
-import { join, resolve, dirname, sep } from 'path'
+import { join, resolve, dirname, sep, basename } from 'path'
 import { execFile, execFileSync, type ChildProcess } from 'child_process'
 import { randomUUID, createHash } from 'crypto'
 import type {
@@ -56,6 +56,7 @@ import { versionAtLeast } from '@shared/launchArgs'
 import { resolveGitBinary } from './nodePack'
 import { bootstrapService } from './bootstrap'
 import { resolveEffectiveInstance } from '@shared/instanceLayout'
+import { mergeEnvMarker, readEnvMarker, writeFileAtomic } from './envMarker'
 
 const EXEC_OPTS = {
   timeout: 30 * 60 * 1000,
@@ -152,6 +153,16 @@ class UpdateDepsFailedAfterSourceOk extends Error {
 
 function pipArgs(base: string[]): string[] {
   const args = [...base]
+  // Never append the general pip mirror on top of an explicit `--index-url`
+  // (torch channel installs): pip's last `-i` wins, which silently replaced
+  // the requested PyTorch CUDA/CPU channel with the generic package mirror.
+  if (
+    args.includes('--index-url') ||
+    args.includes('-i') ||
+    args.some((a) => a.startsWith('--index-url='))
+  ) {
+    return args
+  }
   const pipIndex = String(loadSettings().pipIndex || '').trim()
   if (pipIndex) {
     try {
@@ -192,9 +203,12 @@ export function probeComfyVersion(comfyDir: string): string {
     }
   }
   try {
-    const envFile = join(dirname(comfyDir), '.comfypilot-env.json')
-    const alt = join(comfyDir, '.comfypilot-env.json')
-    for (const f of [alt, envFile]) {
+    const candidates = [
+      join(comfyDir, '.comfypilot-env.json'),
+      instanceEnvMarkerFile(comfyDir),
+      legacyEnvMarkerFile(comfyDir)
+    ]
+    for (const f of candidates) {
       if (!existsSync(f)) continue
       const data = JSON.parse(readFileSync(f, 'utf-8')) as {
         comfyCommit?: string
@@ -222,6 +236,42 @@ export function probeComfyVersion(comfyDir: string): string {
   return 'unknown'
 }
 
+/**
+ * Per-instance metadata paths (P0-5). Two sibling installs can share a parent
+ * directory; journal/pins/provenance files must never be shared between them.
+ * The key is derived deterministically from the install directory basename, so
+ * `readJournal(instanceId)` / `probeComfyVersion(comfyDir)` can locate the
+ * instance-scoped file without an extra id argument.
+ */
+function sanitizeMetaKey(comfyDir: string): string {
+  const base = basename(
+    String(comfyDir || '')
+      .replace(/\\/g, '/')
+      .replace(/\/+$/, '')
+  )
+  return base.replace(/[^A-Za-z0-9._-]+/g, '_') || 'instance'
+}
+
+function legacyEnvMarkerFile(comfyDir: string): string {
+  return join(dirname(comfyDir), '.comfypilot-env.json')
+}
+
+function instanceEnvMarkerFile(comfyDir: string): string {
+  return join(dirname(comfyDir), `.comfypilot-env.${sanitizeMetaKey(comfyDir)}.json`)
+}
+
+/** Read marker metadata, instance marker taking precedence over legacy ones. */
+function readInstallMeta(comfyDir: string): Record<string, unknown> {
+  const merged: Record<string, unknown> = {}
+  const files = [
+    legacyEnvMarkerFile(comfyDir),
+    join(comfyDir, '.comfypilot-env.json'),
+    instanceEnvMarkerFile(comfyDir)
+  ]
+  for (const f of files) Object.assign(merged, readEnvMarker(f))
+  return merged
+}
+
 /** Persist provenance next to the install so future probes can report a version. */
 function stampInstallMeta(
   comfyDir: string,
@@ -231,19 +281,11 @@ function stampInstallMeta(
     comfyVersion?: string
     comfySource?: string
     comfyChannel?: 'stable' | 'nightly'
+    comfyGitBranch?: string
   }
 ): void {
   try {
-    const f = join(dirname(comfyDir), '.comfypilot-env.json')
-    let data: Record<string, unknown> = {}
-    if (existsSync(f)) {
-      try {
-        data = JSON.parse(readFileSync(f, 'utf-8')) as Record<string, unknown>
-      } catch {
-        data = {}
-      }
-    }
-    writeFileSync(f, JSON.stringify({ ...data, ...patch }, null, 2))
+    mergeEnvMarker(instanceEnvMarkerFile(comfyDir), patch)
   } catch {
     /* best-effort */
   }
@@ -261,13 +303,17 @@ function optsChannel(config: ComfyInstanceConfig): 'stable' | 'nightly' {
  * downloads of the same tag must match it. Nightly (`master`) changes by
  * design and is intentionally not pinned.
  */
-function archivePinsFile(comfyDir: string): string {
+function legacyArchivePinsFile(comfyDir: string): string {
   return join(dirname(comfyDir), '.comfypilot-archive-pins.json')
 }
 
-function readArchivePins(comfyDir: string): Record<string, string> {
+function archivePinsFile(comfyDir: string): string {
+  return join(dirname(comfyDir), `.comfypilot-archive-pins.${sanitizeMetaKey(comfyDir)}.json`)
+}
+
+function parseArchivePinsFile(file: string): Record<string, string> {
   try {
-    const parsed = JSON.parse(readFileSync(archivePinsFile(comfyDir), 'utf-8')) as unknown
+    const parsed = JSON.parse(readFileSync(file, 'utf-8')) as unknown
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
     const out: Record<string, string> = {}
     for (const [tag, sha] of Object.entries(parsed as Record<string, unknown>)) {
@@ -279,8 +325,16 @@ function readArchivePins(comfyDir: string): Record<string, string> {
   }
 }
 
+function readArchivePins(comfyDir: string): Record<string, string> {
+  // Legacy shared pins are still honored for backward compatibility, but new
+  // pins are written only to the instance-scoped file.
+  const legacy = parseArchivePinsFile(legacyArchivePinsFile(comfyDir))
+  const own = parseArchivePinsFile(archivePinsFile(comfyDir))
+  return { ...legacy, ...own }
+}
+
 function writeArchivePins(comfyDir: string, pins: Record<string, string>): void {
-  writeFileSync(archivePinsFile(comfyDir), JSON.stringify(pins, null, 2), 'utf-8')
+  writeFileAtomic(archivePinsFile(comfyDir), JSON.stringify(pins, null, 2))
 }
 
 export class ComfyUpdaterService extends EventEmitter {
@@ -575,22 +629,45 @@ export class ComfyUpdaterService extends EventEmitter {
   // ---------- update journal (0.1.17 WP4) ----------
 
   private journalFile(comfyDir: string): string {
+    return join(dirname(comfyDir), `.cp-update-journal.${sanitizeMetaKey(comfyDir)}.json`)
+  }
+
+  private legacyJournalFile(comfyDir: string): string {
     return join(dirname(comfyDir), '.cp-update-journal.json')
   }
 
   private writeJournal(j: UpdateJournal): void {
     try {
-      writeFileSync(this.journalFile(j.comfyDir), JSON.stringify(j, null, 2))
+      writeFileAtomic(this.journalFile(j.comfyDir), JSON.stringify(j, null, 2))
     } catch {
       /* journal is best-effort evidence, never a gate */
     }
   }
 
-  private clearJournal(comfyDir: string): void {
-    try {
-      rmSync(this.journalFile(comfyDir), { force: true })
-    } catch {
-      /* ignore */
+  private clearJournal(comfyDir: string, instanceId?: string): void {
+    const targets = [this.journalFile(comfyDir)]
+    const legacy = this.legacyJournalFile(comfyDir)
+    if (existsSync(legacy)) {
+      try {
+        const parsed = JSON.parse(readFileSync(legacy, 'utf-8')) as Partial<UpdateJournal>
+        const sameInstance = instanceId
+          ? parsed.instanceId === instanceId
+          : Boolean(parsed.instanceId) &&
+            resolve(normalizePathEverySegment(String(parsed.comfyDir || ''))) ===
+              resolve(normalizePathEverySegment(comfyDir))
+        // Two sibling installs can share a parent: only remove the legacy file
+        // when it demonstrably belongs to this instance/install.
+        if (sameInstance) targets.push(legacy)
+      } catch {
+        /* malformed legacy file — leave it alone */
+      }
+    }
+    for (const f of targets) {
+      try {
+        rmSync(f, { force: true })
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -630,8 +707,12 @@ export class ComfyUpdaterService extends EventEmitter {
       return null
     }
     const comfyDir = resolve(normalizePathEverySegment(config.path))
-    const file = this.journalFile(comfyDir)
-    if (!existsSync(file)) return null
+    const primary = this.journalFile(comfyDir)
+    const legacy = this.legacyJournalFile(comfyDir)
+    // Prefer the instance-scoped journal. Legacy shared-parent journal is only
+    // read as a fallback and must still match this instance and install dir.
+    const file = existsSync(primary) ? primary : existsSync(legacy) ? legacy : null
+    if (!file) return null
     try {
       const j = JSON.parse(readFileSync(file, 'utf-8')) as UpdateJournal
       if (!j || !j.backupPath) return null
@@ -640,7 +721,7 @@ export class ComfyUpdaterService extends EventEmitter {
       if (j.instanceId !== instanceId) return null
       if (resolve(normalizePathEverySegment(String(j.comfyDir || ''))) !== comfyDir) return null
       if (j.status === 'verify-failed' && this.journalBackupMatchesHead(j)) {
-        this.clearJournal(comfyDir)
+        this.clearJournal(comfyDir, instanceId)
         return null
       }
       return j
@@ -668,8 +749,208 @@ export class ComfyUpdaterService extends EventEmitter {
       }
     }
     const ok = await this.performRollback(j.comfyDir, j.backupPath, j.backupKind)
-    if (ok) this.clearJournal(j.comfyDir)
+    if (ok) {
+      // Restore node versions recorded before the interrupted update too
+      // (best-effort: source rollback already succeeded).
+      if (j.nodeSnapshotId) {
+        try {
+          const { nodePackService } = await import('./nodePack')
+          await nodePackService.restoreNodeVersions(j.nodeSnapshotId, instanceId)
+        } catch {
+          /* best-effort — journal still clears because the tree was restored */
+        }
+      }
+      this.clearJournal(j.comfyDir, instanceId)
+    }
     return ok
+  }
+
+  /** Current branch name, or 'HEAD' when detached; '' when git is unavailable. */
+  private async gitAbbrevBranch(gitBin: string, comfyDir: string): Promise<string> {
+    try {
+      return (
+        await this.runRaw(gitBin, ['-C', comfyDir, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+          timeout: 5000
+        })
+      ).trim()
+    } catch {
+      return ''
+    }
+  }
+
+  private async gitRefExists(gitBin: string, comfyDir: string, ref: string): Promise<boolean> {
+    try {
+      const out = (
+        await this.runRaw(gitBin, ['-C', comfyDir, 'rev-parse', '--verify', '--quiet', ref], {
+          timeout: 5000
+        })
+      ).trim()
+      return Boolean(out)
+    } catch {
+      return false
+    }
+  }
+
+  private async gitHasUpstream(
+    gitBin: string,
+    comfyDir: string,
+    branch?: string
+  ): Promise<string | null> {
+    const spec = branch ? `${branch}@{u}` : '@{u}'
+    try {
+      const out = (
+        await this.runRaw(
+          gitBin,
+          ['-C', comfyDir, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', spec],
+          { timeout: 5000 }
+        )
+      ).trim()
+      return out || null
+    } catch {
+      return null
+    }
+  }
+
+  /** Discover the remote's default/only branch (origin/HEAD → master/main → single). */
+  private async discoverRemoteBranch(gitBin: string, comfyDir: string): Promise<string | null> {
+    try {
+      const sym = (
+        await this.runRaw(
+          gitBin,
+          ['-C', comfyDir, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+          { timeout: 5000 }
+        )
+      ).trim()
+      const m = sym.match(/^[^/]+\/(.+)$/)
+      if (m && m[1] && m[1] !== 'HEAD') return m[1]
+    } catch {
+      /* no origin/HEAD → try conventional names */
+    }
+    for (const candidate of ['master', 'main']) {
+      if (await this.gitRefExists(gitBin, comfyDir, `refs/remotes/origin/${candidate}`)) {
+        return candidate
+      }
+    }
+    try {
+      const out = (
+        await this.runRaw(
+          gitBin,
+          ['-C', comfyDir, 'for-each-ref', '--format=%(refname:short)', 'refs/remotes/origin'],
+          { timeout: 5000 }
+        )
+      ).trim()
+      const branches = new Set<string>()
+      for (const line of out.split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed || trimmed.endsWith('/HEAD')) continue
+        const slash = trimmed.indexOf('/')
+        if (slash > 0) {
+          const b = trimmed.slice(slash + 1)
+          if (b) branches.add(b)
+        }
+      }
+      if (branches.size === 1) return [...branches][0]
+    } catch {
+      /* unable to enumerate remotes */
+    }
+    return null
+  }
+
+  /**
+   * Reattach a detached HEAD (left behind by a stable tag checkout) to a real
+   * tracking branch before a nightly `pull --ff-only`. Returns the branch used,
+   * or undefined when branch state could not be probed (let git report).
+   */
+  private async ensureNightlyBranch(gitBin: string, comfyDir: string): Promise<string | undefined> {
+    const current = await this.gitAbbrevBranch(gitBin, comfyDir)
+    // Empty output only happens with partial test doubles / broken repos — let
+    // `git pull --ff-only` surface the real error instead of guessing.
+    if (!current) return undefined
+    if (current !== 'HEAD') {
+      if (await this.gitHasUpstream(gitBin, comfyDir)) return current
+      if (await this.gitRefExists(gitBin, comfyDir, `refs/remotes/origin/${current}`)) {
+        await this.run(
+          gitBin,
+          ['-C', comfyDir, 'branch', '--set-upstream-to', `origin/${current}`, current],
+          { timeout: 15000 }
+        )
+        return current
+      }
+      throw new Error(
+        `Cannot update nightly: current git branch "${current}" has no upstream tracking branch in ${comfyDir}. ` +
+          `Set one (git branch --set-upstream-to=origin/${current}) and retry.`
+      )
+    }
+    const meta = readInstallMeta(comfyDir)
+    const saved = typeof meta.comfyGitBranch === 'string' ? String(meta.comfyGitBranch).trim() : ''
+    let target = saved
+    if (!target) target = (await this.discoverRemoteBranch(gitBin, comfyDir)) || ''
+    if (!target) {
+      throw new Error(
+        `Cannot update nightly: git HEAD is detached in ${comfyDir} and no tracking or default branch could be found. ` +
+          `Check out a branch with an upstream (for example "git checkout master") and retry.`
+      )
+    }
+    const hasLocal = await this.gitRefExists(gitBin, comfyDir, `refs/heads/${target}`)
+    const hasRemote = await this.gitRefExists(gitBin, comfyDir, `refs/remotes/origin/${target}`)
+    if (hasLocal) {
+      await this.run(gitBin, ['-C', comfyDir, 'checkout', target], { timeout: 120000 })
+      if (!(await this.gitHasUpstream(gitBin, comfyDir))) {
+        if (hasRemote) {
+          await this.run(
+            gitBin,
+            ['-C', comfyDir, 'branch', '--set-upstream-to', `origin/${target}`, target],
+            { timeout: 15000 }
+          )
+        } else {
+          throw new Error(
+            `Cannot update nightly: branch "${target}" has no upstream tracking branch in ${comfyDir}.`
+          )
+        }
+      }
+      return target
+    }
+    if (hasRemote) {
+      await this.run(
+        gitBin,
+        ['-C', comfyDir, 'checkout', '-b', target, '--track', `origin/${target}`],
+        { timeout: 120000 }
+      )
+      return target
+    }
+    throw new Error(
+      `Cannot update nightly: branch "${target}" does not exist locally or on origin in ${comfyDir}. Refusing to guess a branch.`
+    )
+  }
+
+  /** Upstream ref for a nightly `check()`; detached HEAD uses the saved/default branch. */
+  private async resolveNightlyUpstreamRef(
+    gitBin: string,
+    comfyDir: string
+  ): Promise<string | null> {
+    const current = await this.gitAbbrevBranch(gitBin, comfyDir)
+    if (!current) return '@{u}'
+    if (current !== 'HEAD') {
+      if (await this.gitHasUpstream(gitBin, comfyDir)) return '@{u}'
+      if (await this.gitRefExists(gitBin, comfyDir, `refs/remotes/origin/${current}`)) {
+        return `origin/${current}`
+      }
+      return '@{u}'
+    }
+    const meta = readInstallMeta(comfyDir)
+    const saved = typeof meta.comfyGitBranch === 'string' ? String(meta.comfyGitBranch).trim() : ''
+    let target = saved
+    if (!target) target = (await this.discoverRemoteBranch(gitBin, comfyDir)) || ''
+    if (!target) return null
+    const localUpstream = await this.gitHasUpstream(gitBin, comfyDir, target)
+    if (localUpstream) return localUpstream
+    if (await this.gitRefExists(gitBin, comfyDir, `refs/remotes/origin/${target}`)) {
+      return `origin/${target}`
+    }
+    if (await this.gitRefExists(gitBin, comfyDir, `refs/heads/${target}`)) {
+      return target
+    }
+    return null
   }
 
   /**
@@ -764,9 +1045,15 @@ export class ComfyUpdaterService extends EventEmitter {
         // remote URL for informational purposes / mirror rewrite is NOT applied
         // to fetch (the local remote is already configured at clone time).
         await this.run(gitBin, ['-C', comfyDir, 'fetch', '--quiet', '--tags'], { timeout: 60000 })
+        const upstream = await this.resolveNightlyUpstreamRef(gitBin, comfyDir)
+        if (!upstream) {
+          throw new Error(
+            `Git HEAD is detached in ${comfyDir} and no tracking or default branch could be found — cannot check for nightly updates`
+          )
+        }
         const behindOut = await this.run(
           gitBin,
-          ['-C', comfyDir, 'rev-list', '--count', 'HEAD..@{u}'],
+          ['-C', comfyDir, 'rev-list', '--count', `HEAD..${upstream}`],
           {
             timeout: 10000
           }
@@ -776,12 +1063,12 @@ export class ComfyUpdaterService extends EventEmitter {
         let latest = ''
         try {
           latestCommit = (
-            await this.run(gitBin, ['-C', comfyDir, 'rev-parse', '--short', '@{u}'], {
+            await this.run(gitBin, ['-C', comfyDir, 'rev-parse', '--short', upstream], {
               timeout: 5000
             })
           ).trim()
           latest = (
-            await this.run(gitBin, ['-C', comfyDir, 'describe', '--tags', '--always', '@{u}'], {
+            await this.run(gitBin, ['-C', comfyDir, 'describe', '--tags', '--always', upstream], {
               timeout: 5000
             })
           ).trim()
@@ -832,19 +1119,50 @@ export class ComfyUpdaterService extends EventEmitter {
         }
         const latestCommit = (data.sha || '').slice(0, 12)
         const latestDate = data.commit?.committer?.date
-        // Local stamp (if any) is a commit sha or a fetch date.
-        let updatable = true
-        if (latestCommit && current && /^[a-f0-9]{7,}$/i.test(current)) {
-          updatable = !latestCommit.startsWith(current) && !current.startsWith(latestCommit)
-        } else if (latestDate && current && /^\d{4}-\d{2}-\d{2}/.test(current)) {
-          updatable = current < latestDate.slice(0, 10)
+        // Prefer commit/date when known — `current` may be a semantic version
+        // even though the install stamp records the underlying commit/date.
+        const meta = readInstallMeta(comfyDir)
+        const metaCommit = typeof meta.comfyCommit === 'string' ? meta.comfyCommit.trim() : ''
+        const metaFetchedAt = typeof meta.comfyFetchedAt === 'number' ? meta.comfyFetchedAt : 0
+        let localCommit = /^[a-f0-9]{7,}$/i.test(current) ? current : metaCommit
+        if (!localCommit) localCommit = ''
+        let localDate = /^\d{4}-\d{2}-\d{2}/.test(current) ? current.slice(0, 10) : ''
+        if (!localDate && metaFetchedAt > 0) {
+          try {
+            localDate = new Date(metaFetchedAt).toISOString().slice(0, 10)
+          } catch {
+            localDate = ''
+          }
+        }
+        const currentVersion = current.replace(/^v/, '')
+        const latestTag = latestRelease?.tag?.replace(/^v/, '')
+        let updatable: boolean
+        let unknown = false
+        let error: string | undefined
+        if (latestCommit && localCommit) {
+          updatable = !latestCommit.startsWith(localCommit) && !localCommit.startsWith(latestCommit)
+        } else if (latestDate && /^\d{4}-\d{2}-\d{2}/.test(localDate)) {
+          updatable = localDate < latestDate.slice(0, 10)
+        } else if (/^\d+\.\d+(?:\.\d+)?$/.test(currentVersion) && latestTag) {
+          // Semantic-versioned zip install without commit/date provenance:
+          // compare against the latest official release tag (same rule as
+          // stable) instead of blindly claiming an update is available.
+          updatable = latestTag !== currentVersion && versionAtLeast(latestTag, currentVersion)
+        } else {
+          // No commit/date and no comparable release tag — report unknown
+          // rather than an always-true update offer.
+          updatable = false
+          unknown = true
+          error = `Could not determine whether a newer ComfyUI build is available for version "${current}"`
         }
         return {
           instanceId,
           current,
-          latest: latestCommit || latestDate || undefined,
+          latest: latestCommit || latestDate || latestTag || undefined,
           source: 'zip',
           updatable,
+          ...(unknown ? { unknown: true } : {}),
+          ...(error ? { error } : {}),
           latestCommit: latestCommit || undefined,
           latestRelease,
           channel,
@@ -915,6 +1233,10 @@ export class ComfyUpdaterService extends EventEmitter {
     /** 0.1.17 (WP4-3): pre-fetch tree state + whether a zip overlay was attempted. */
     let gitBefore: { head: string; status: string } | null = null
     let overlayAttempted = false
+    /** True once fetch/overlay completed and provenance was stamped. */
+    let sourceApplied = false
+    /** True once the fetch step started (even if it failed mid-way). */
+    let fetchAttempted = false
     let nodeSnapshotId: string | undefined
     try {
       // 0.2.5 WP5: resolve the stable tag before touching the tree, but inside
@@ -1017,6 +1339,11 @@ export class ComfyUpdaterService extends EventEmitter {
       const backupsRoot = join(dirname(comfyDir), '.cp-backups')
       mkdirSync(backupsRoot, { recursive: true })
       backupPath = join(backupsRoot, `${Date.now()}`)
+      // Two installs (or two rapid runs) can collide in the same millisecond;
+      // never share/reuse a backup directory.
+      if (existsSync(backupPath)) {
+        backupPath = join(backupsRoot, `${Date.now()}-${randomUUID().slice(0, 8)}`)
+      }
       mkdirSync(backupPath, { recursive: true })
       if (source2 === 'git') {
         // git is self-versioned: record the current sha so rollback can reset.
@@ -1049,6 +1376,20 @@ export class ComfyUpdaterService extends EventEmitter {
         backupKind = 'files'
         this.log('backup', `copied ${copied} core entries to ${backupPath}`)
       }
+      // Save the pre-update instance env marker so rollback (in-run or from a
+      // journal after a crash) restores version/channel/date provenance instead
+      // of leaving the marker claiming the failed update's version.
+      try {
+        const markerFile = instanceEnvMarkerFile(comfyDir)
+        const existed = existsSync(markerFile)
+        const content = existed ? readFileSync(markerFile, 'utf-8') : null
+        writeFileSync(
+          join(backupPath, 'env-marker.json'),
+          JSON.stringify({ exists: existed, content }, null, 2)
+        )
+      } catch {
+        /* marker snapshot is best-effort; rollback still restores source */
+      }
       if (this.progress) this.progress.backupPath = backupPath
       this.setStep('backup', 'done', backupPath, undefined, 'update.msgBackup', {
         path: backupPath
@@ -1071,11 +1412,24 @@ export class ComfyUpdaterService extends EventEmitter {
       gitBefore = source2 === 'git' ? await this.snapshotGitTree(comfyDir) : null
 
       // 3. fetch
+      fetchAttempted = true
       if (source2 === 'git') {
         this.setStep('fetch', 'running', 'Pulling latest source…', undefined, 'update.msgFetchGit')
         const gitBin = resolveGitBinary()
+        let stableBranchToRestore = ''
         try {
           if (channel === 'stable') {
+            // Remember the branch we are leaving (or a previously saved one
+            // when already detached) so switching back to nightly can reattach.
+            const currentBranch = await this.gitAbbrevBranch(gitBin, comfyDir)
+            if (currentBranch && currentBranch !== 'HEAD') {
+              stableBranchToRestore = currentBranch
+            } else {
+              const meta = readInstallMeta(comfyDir)
+              if (typeof meta.comfyGitBranch === 'string') {
+                stableBranchToRestore = String(meta.comfyGitBranch).trim()
+              }
+            }
             await this.run(gitBin, ['-C', comfyDir, 'fetch', '--tags', '--quiet'], {
               timeout: 120000
             })
@@ -1093,6 +1447,8 @@ export class ComfyUpdaterService extends EventEmitter {
               timeout: 120000
             })
           } else {
+            const branch = await this.ensureNightlyBranch(gitBin, comfyDir)
+            if (branch) this.log('fetch', `on branch ${branch}`)
             await this.run(gitBin, ['-C', comfyDir, 'pull', '--ff-only'], { timeout: 300000 })
           }
         } catch (e) {
@@ -1102,10 +1458,14 @@ export class ComfyUpdaterService extends EventEmitter {
             'fetch',
             `${channel === 'stable' ? 'stable checkout' : 'pull --ff-only'} failed: ${msg}`
           )
-          // A failed ff-only pull/checkout means local changes or diverged
-          // history. The working tree was NOT rewritten by us — do NOT rollback.
+          // Git may have rewritten files before failing (or the snapshot may
+          // be unavailable); the catch handler compares real tree snapshots
+          // before deciding whether rollback is safe.
+          const hint = msg.startsWith('Cannot update nightly')
+            ? 'No source files were changed.'
+            : `Commit/stash local changes in ${comfyDir} and retry. Your local files were left untouched.`
           throw new UpdateAbortedNoTreeChange(
-            `git ${channel === 'stable' ? `checkout ${stableTag}` : 'pull --ff-only'} failed: ${msg}. Commit/stash local changes in ${comfyDir} and retry. Your local files were left untouched.`
+            `git ${channel === 'stable' ? `checkout ${stableTag}` : 'pull --ff-only'} failed: ${msg}. ${hint}`
           )
         }
         treeModified = true
@@ -1121,8 +1481,12 @@ export class ComfyUpdaterService extends EventEmitter {
           comfyVersion: readComfyVersion(comfyDir),
           comfyFetchedAt: Date.now(),
           comfySource: 'git',
-          comfyChannel: channel
+          comfyChannel: channel,
+          ...(channel === 'stable' && stableBranchToRestore
+            ? { comfyGitBranch: stableBranchToRestore }
+            : {})
         })
+        sourceApplied = true
         this.log('fetch', `updated to ${sha}`)
         this.setStep('fetch', 'done', `HEAD ${sha}`, undefined, 'update.msgFetchGitDone', { sha })
       } else {
@@ -1137,6 +1501,7 @@ export class ComfyUpdaterService extends EventEmitter {
           comfySource: 'zip',
           comfyChannel: channel
         })
+        sourceApplied = true
         this.setStep('fetch', 'done', 'Archive overlaid', undefined, 'update.msgFetchZipDone')
       }
       this.assertNotCancelled()
@@ -1413,7 +1778,7 @@ export class ComfyUpdaterService extends EventEmitter {
       // 7. done — cleanup backup only when everything succeeded.
       // Clear the journal FIRST: it used to survive until after an awaited
       // relaunch, so a crash in that window pointed at a deleted backup.
-      if (!verifyFailed) this.clearJournal(comfyDir)
+      if (!verifyFailed) this.clearJournal(comfyDir, config.id)
       this.setStep('rollback', 'skipped', 'Not needed')
       if (backupPath && backupKind === 'files' && !verifyFailed) {
         // 0.1.17 (review fix): a failed health check means the update is NOT
@@ -1467,27 +1832,38 @@ export class ComfyUpdaterService extends EventEmitter {
       // custom_nodes. Surface a summary notification (non-blocking).
       void this.postUpdateNodeCheck(config.id).catch(() => undefined)
     } catch (err) {
-      // A stable archive whose update failed did not earn a continuity pin.
-      this.clearUnverifiedArchivePin(comfyDir)
+      // A stable archive whose source overlay never completed did not earn a
+      // continuity pin. Once the source overlay succeeded, the tag bytes are
+      // already proven/canonical — a later requirements/verify failure must
+      // not open a new TOFU window for the next retry.
+      if (sourceApplied) this.pendingArchivePin = null
+      else this.clearUnverifiedArchivePin(comfyDir)
       const message = err instanceof Error ? err.message : String(err)
       // 0.1.18 (WP2): machine-readable cause for the renderer (localized hint).
       const errorCode = (err as { code?: string })?.code
       const cancelled = this.isCancelled || /cancelled/i.test(message)
-      const noTreeChange = err instanceof UpdateAbortedNoTreeChange
       const depsFailed = err instanceof UpdateDepsFailedAfterSourceOk
 
       // 0.1.17 (WP4-3): decide by the real diff. A git tree counts as changed
       // when HEAD or the working status differs from the pre-fetch snapshot;
-      // a zip tree counts as changed once the overlay was attempted.
+      // a zip tree counts as changed once the overlay was attempted. An
+      // UpdateAbortedNoTreeChange label is not trusted over the real diff, and
+      // when a snapshot is unavailable we must not assume "no change".
       let treeChanged = treeModified
       if (gitBefore) {
         const after = await this.snapshotGitTree(comfyDir).catch(() => null)
-        treeChanged =
-          Boolean(after) && (after!.head !== gitBefore.head || after!.status !== gitBefore.status)
+        treeChanged = after
+          ? after.head !== gitBefore.head || after.status !== gitBefore.status
+          : true
       } else if (overlayAttempted) {
         treeChanged = true
+      } else if (fetchAttempted) {
+        // Git fetch/checkout was attempted and the pre-fetch snapshot was
+        // unavailable → assume the tree may have changed; performRollback's
+        // dirty-tracked guard still protects user edits.
+        treeChanged = true
       }
-      if (noTreeChange || depsFailed || !treeChanged) {
+      if (depsFailed || !treeChanged) {
         // Nothing of ours to undo (pull failed before touching the tree), OR
         // the source update itself succeeded and only deps failed — rolling
         // the source back would throw away a good update.
@@ -1522,8 +1898,8 @@ export class ComfyUpdaterService extends EventEmitter {
         }
         // 0.1.18 (regression): an untouched tree must not leave a rollback
         // banner/backup behind — the journal was written before the fetch.
-        if (noTreeChange || !treeChanged) {
-          this.clearJournal(comfyDir)
+        if (!depsFailed && !treeChanged) {
+          this.clearJournal(comfyDir, config.id)
           if (backupPath) {
             try {
               rmSync(backupPath, { recursive: true, force: true })
@@ -1591,7 +1967,7 @@ export class ComfyUpdaterService extends EventEmitter {
           }
         }
         // Back on the previous tree — nothing left to recover.
-        this.clearJournal(comfyDir)
+        this.clearJournal(comfyDir, config.id)
       } else {
         this.setStep(
           'rollback',
@@ -1756,57 +2132,55 @@ export class ComfyUpdaterService extends EventEmitter {
     if (!isSafeExternalUrl(url)) throw new Error('Blocked ComfyUI archive URL')
     const { session } = await import('electron')
     const tmpZip = join(dirname(comfyDir), `._comfyui_update_${Date.now()}.zip`)
-    const ac = new AbortController()
-    this.fetches.add(ac)
-    const hash = createHash('sha256')
-    let res: Response
-    let received = 0
+    let staging: string | undefined
+    // Single cleanup boundary: a cancel/failure after download but before the
+    // extraction block used to leak the downloaded archive next to the install.
     try {
-      res = await session.defaultSession.fetch(url, {
-        headers: { 'User-Agent': 'ComfyPilot/0.1' },
-        // Abortable: cancel() must interrupt a 500 MB download immediately.
-        signal: AbortSignal.any([ac.signal, AbortSignal.timeout(10 * 60 * 1000)])
-      })
-      if (!res.ok) throw new Error(`ComfyUI archive download failed: HTTP ${res.status}`)
-      const total = Number(res.headers.get('content-length') || 0)
-      // 0.1.17 (review fix): the controller used to leave `fetches` right after
-      // the headers arrived, so cancel() could no longer abort the body — a
-      // 500 MB download kept running to completion after the user cancelled.
-      received = await this.streamBodyToFile(res, tmpZip, (chunk) => hash.update(chunk))
-      this.setBytes({
-        receivedBytes: received,
-        totalBytes: total || received,
-        speedBps: 0,
-        label: 'ComfyUI archive'
-      })
-    } finally {
-      this.fetches.delete(ac)
-    }
-    this.assertNotCancelled()
-    const archiveSha = hash.digest('hex')
-    if (stableTag) {
-      // Tags are immutable: a different archive for the same tag means the
-      // mirror/network substituted content. First download is TOFU.
-      const pinned = readArchivePins(comfyDir)[stableTag]
-      if (pinned && pinned.toLowerCase() !== String(archiveSha).toLowerCase()) {
-        try {
-          rmSync(tmpZip, { force: true })
-        } catch {
-          /* ignore */
-        }
-        throw new Error(
-          `Stable ComfyUI archive for ${stableTag} changed since its first verified download — refusing a possible mirror substitution`
-        )
+      const ac = new AbortController()
+      this.fetches.add(ac)
+      const hash = createHash('sha256')
+      let res: Response
+      let received = 0
+      try {
+        res = await session.defaultSession.fetch(url, {
+          headers: { 'User-Agent': 'ComfyPilot/0.1' },
+          // Abortable: cancel() must interrupt a 500 MB download immediately.
+          signal: AbortSignal.any([ac.signal, AbortSignal.timeout(10 * 60 * 1000)])
+        })
+        if (!res.ok) throw new Error(`ComfyUI archive download failed: HTTP ${res.status}`)
+        const total = Number(res.headers.get('content-length') || 0)
+        // 0.1.17 (review fix): the controller used to leave `fetches` right after
+        // the headers arrived, so cancel() could no longer abort the body — a
+        // 500 MB download kept running to completion after the user cancelled.
+        received = await this.streamBodyToFile(res, tmpZip, (chunk) => hash.update(chunk))
+        this.setBytes({
+          receivedBytes: received,
+          totalBytes: total || received,
+          speedBps: 0,
+          label: 'ComfyUI archive'
+        })
+      } finally {
+        this.fetches.delete(ac)
       }
-      this.pendingArchivePin = { tag: stableTag, sha: archiveSha, existed: Boolean(pinned) }
-    } else {
-      this.log('fetch', 'Nightly archive follows master — no immutable-tag hash pin')
-    }
+      this.assertNotCancelled()
+      const archiveSha = hash.digest('hex')
+      if (stableTag) {
+        // Tags are immutable: a different archive for the same tag means the
+        // mirror/network substituted content. First download is TOFU.
+        const pinned = readArchivePins(comfyDir)[stableTag]
+        if (pinned && pinned.toLowerCase() !== String(archiveSha).toLowerCase()) {
+          throw new Error(
+            `Stable ComfyUI archive for ${stableTag} changed since its first verified download — refusing a possible mirror substitution`
+          )
+        }
+        this.pendingArchivePin = { tag: stableTag, sha: archiveSha, existed: Boolean(pinned) }
+      } else {
+        this.log('fetch', 'Nightly archive follows master — no immutable-tag hash pin')
+      }
 
-    // Extract to a staging dir first, then overlay.
-    const staging = join(dirname(comfyDir), `._comfyui_staging_${Date.now()}`)
-    mkdirSync(staging, { recursive: true })
-    try {
+      // Extract to a staging dir first, then overlay.
+      staging = join(dirname(comfyDir), `._comfyui_staging_${Date.now()}`)
+      mkdirSync(staging, { recursive: true })
       const { safeUnzip } = await import('./zipSafe')
       await safeUnzip(tmpZip, staging)
       this.assertNotCancelled()
@@ -1862,10 +2236,12 @@ export class ComfyUpdaterService extends EventEmitter {
       } catch {
         /* ignore */
       }
-      try {
-        rmSync(staging, { recursive: true, force: true })
-      } catch {
-        /* ignore */
+      if (staging) {
+        try {
+          rmSync(staging, { recursive: true, force: true })
+        } catch {
+          /* ignore */
+        }
       }
       this.setBytes(undefined)
     }
@@ -2040,6 +2416,29 @@ export class ComfyUpdaterService extends EventEmitter {
     return removed
   }
 
+  /** Restore the instance env marker saved next to a backup (if present). */
+  private restoreEnvMarkerFromBackup(comfyDir: string, backupPath: string): void {
+    const snapshot = join(backupPath, 'env-marker.json')
+    if (!existsSync(snapshot)) return
+    try {
+      const parsed = JSON.parse(readFileSync(snapshot, 'utf-8')) as {
+        exists?: boolean
+        content?: string | null
+      }
+      const markerFile = instanceEnvMarkerFile(comfyDir)
+      if (parsed.exists && typeof parsed.content === 'string') {
+        writeFileAtomic(markerFile, parsed.content)
+      } else if (!parsed.exists) {
+        rmSync(markerFile, { force: true })
+      }
+    } catch (e) {
+      this.log(
+        'rollback',
+        `env marker restore skipped: ${e instanceof Error ? e.message : String(e)}`
+      )
+    }
+  }
+
   /**
    * Rollback. Never goes through `this.run()` — a cancelled update must still
    * be able to restore the previous state (otherwise cancel leaves a half-
@@ -2074,6 +2473,7 @@ export class ComfyUpdaterService extends EventEmitter {
       }
       await this.runRaw(gitBin, ['-C', comfyDir, 'reset', '--hard', sha], { timeout: 60000 })
       this.log('rollback', `git reset --hard ${sha}`)
+      this.restoreEnvMarkerFromBackup(comfyDir, backupPath)
       return true
     }
     // files: restore every entry from backup over the install (preserved dirs untouched
@@ -2089,7 +2489,7 @@ export class ComfyUpdaterService extends EventEmitter {
         inventory = JSON.parse(readFileSync(inventoryFile, 'utf-8')) as string[]
       } catch {
         inventory = readdirSync(backupPath).filter(
-          (n) => n !== 'manifest.json' && n !== 'inventory.json'
+          (n) => n !== 'manifest.json' && n !== 'inventory.json' && n !== 'env-marker.json'
         )
       }
       const kept = new Set(inventory)
@@ -2107,7 +2507,9 @@ export class ComfyUpdaterService extends EventEmitter {
       if (removed) this.log('rollback', `removed ${removed} entries added by the update`)
     }
     for (const name of readdirSync(backupPath)) {
-      if (name === 'manifest.json' || name === 'inventory.json') continue
+      if (name === 'manifest.json' || name === 'inventory.json' || name === 'env-marker.json') {
+        continue
+      }
       const from = join(backupPath, name)
       const to = join(comfyDir, name)
       try {
@@ -2123,6 +2525,7 @@ export class ComfyUpdaterService extends EventEmitter {
       }
     }
     this.log('rollback', 'core files restored from backup')
+    this.restoreEnvMarkerFromBackup(comfyDir, backupPath)
     return true
   }
 

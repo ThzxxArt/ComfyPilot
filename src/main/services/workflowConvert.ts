@@ -18,8 +18,8 @@ interface UiNode {
   type: string
   mode?: number
   inputs?: Array<{ name: string; link?: number | null; widget?: { name?: string }; type?: string }>
-  outputs?: Array<{ links?: number[] | null; name?: string }>
-  widgets_values?: unknown[]
+  outputs?: Array<{ links?: number[] | null; name?: string; type?: string }>
+  widgets_values?: unknown[] | Record<string, unknown>
   widgets?: Array<{ name?: string }>
   properties?: Record<string, unknown>
 }
@@ -27,6 +27,87 @@ interface UiNode {
 interface UiWorkflow {
   nodes?: UiNode[]
   links?: Array<[number, number, number, number, number, string] | number[]>
+  definitions?: unknown
+}
+
+/** Names that must not become own keys on the API inputs object. */
+const UNSAFE_INPUT_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
+
+function setInputValue(inputs: Record<string, unknown>, name: string, value: unknown): void {
+  if (!name || UNSAFE_INPUT_KEYS.has(name)) return
+  Object.defineProperty(inputs, name, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true
+  })
+}
+
+// ---------- unsupported workflow features ----------
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const SUBGRAPH_TYPE_RE = /^subgraph(?:node)?(?:[^a-z]|$)/i
+
+export const SUBGRAPH_UNSUPPORTED_MESSAGE =
+  'Subgraph workflows are not supported yet: this workflow uses definitions/subgraphs that cannot be converted to an API prompt'
+
+function nonEmptyDefinitionValue(value: unknown): boolean {
+  if (value == null) return false
+  if (Array.isArray(value)) return value.length > 0
+  if (typeof value === 'object') return Object.keys(value as Record<string, unknown>).length > 0
+  return value !== ''
+}
+
+function graphHasUnsupportedSubgraph(value: unknown, seen = new Set<object>()): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  if (seen.has(value)) return false
+  seen.add(value)
+  const graph = value as Record<string, unknown>
+  const defs = graph.definitions
+  if (defs != null) {
+    if (Array.isArray(defs)) {
+      if (defs.length > 0) return true
+    } else if (typeof defs === 'object') {
+      const defsObj = defs as Record<string, unknown>
+      if (nonEmptyDefinitionValue(defsObj.subgraphs)) return true
+      for (const [key, v] of Object.entries(defsObj)) {
+        if (key === 'subgraphs') continue
+        if (nonEmptyDefinitionValue(v)) return true
+      }
+    } else if (defs !== '') {
+      return true
+    }
+  }
+  if (Array.isArray(graph.nodes)) {
+    for (const raw of graph.nodes) {
+      if (!raw || typeof raw !== 'object') continue
+      const node = raw as Record<string, unknown>
+      const type = typeof node.type === 'string' ? node.type : ''
+      if (type && (UUID_RE.test(type) || SUBGRAPH_TYPE_RE.test(type))) return true
+      const props = node.properties
+      if (props && typeof props === 'object' && !Array.isArray(props)) {
+        const p = props as Record<string, unknown>
+        if (nonEmptyDefinitionValue(p.subgraph) || nonEmptyDefinitionValue(p.subgraphId)) {
+          return true
+        }
+      }
+    }
+  }
+  if (!Array.isArray(graph.nodes)) {
+    for (const key of ['workflow', 'prompt']) {
+      if (graphHasUnsupportedSubgraph(graph[key], seen)) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Detect workflows using ComfyUI subgraphs/graph definitions. These cannot be
+ * flattened into a reliable API prompt yet, so callers must reject them with a
+ * readable error instead of emitting a prompt with missing/wrong links.
+ */
+export function subgraphWorkflowError(value: unknown): string | null {
+  return graphHasUnsupportedSubgraph(value) ? SUBGRAPH_UNSUPPORTED_MESSAGE : null
 }
 
 /** Node types that must never enter the API prompt. */
@@ -163,12 +244,16 @@ const WIDGET_ORDER: Record<string, string[]> = {
   SAMLoader: ['model_name', 'device_mode']
 }
 
+function isPrimitiveNodeType(type: string): boolean {
+  return type === 'PrimitiveNode' || type === 'Primitive' || type.startsWith('Primitive')
+}
+
 function isNonExecutable(type: string): boolean {
   return (
     NON_EXECUTABLE_TYPES.has(type) ||
     type.startsWith('Note') ||
     type === 'Reroute' ||
-    type.startsWith('Primitive')
+    isPrimitiveNodeType(type)
   )
 }
 
@@ -199,9 +284,48 @@ function widgetValueMatchesType(inputType: string | undefined, value: unknown): 
   return false
 }
 
-function mapWidgets(node: UiNode, linkedNames: Set<string>): Record<string, unknown> {
-  const values = node.widgets_values || []
+function isNamedWidgetMap(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function mapNamedWidgets(
+  node: UiNode,
+  values: Record<string, unknown>,
+  linkedNames: Set<string>
+): Record<string, unknown> {
   const inputs: Record<string, unknown> = {}
+  const ordered: string[] = []
+  const seen = new Set<string>()
+  const addName = (name: string | undefined): void => {
+    if (!name || seen.has(name)) return
+    seen.add(name)
+    ordered.push(name)
+  }
+  const knownOrder = WIDGET_ORDER[node.type]
+  if (knownOrder && knownOrder.length) {
+    for (const name of knownOrder) addName(name)
+  } else if (Array.isArray(node.widgets)) {
+    for (const w of node.widgets) addName(w?.name)
+  }
+  // Include explicit map keys not covered by the known order, deterministically.
+  for (const key of Object.keys(values).sort()) addName(key)
+
+  for (const name of ordered) {
+    if (!Object.prototype.hasOwnProperty.call(values, name)) continue
+    if (UNSAFE_INPUT_KEYS.has(name) || UI_ONLY_WIDGETS.has(name) || linkedNames.has(name)) continue
+    const value = values[name]
+    if (value === undefined) continue
+    setInputValue(inputs, name, value)
+  }
+  return inputs
+}
+
+function mapWidgets(node: UiNode, linkedNames: Set<string>): Record<string, unknown> {
+  const inputs: Record<string, unknown> = {}
+  if (isNamedWidgetMap(node.widgets_values)) {
+    return mapNamedWidgets(node, node.widgets_values, linkedNames)
+  }
+  const values = Array.isArray(node.widgets_values) ? node.widgets_values : []
   if (!values.length) return inputs
 
   // Prefer a known full builtin order; else widgets metadata; else widget-backed
@@ -227,7 +351,7 @@ function mapWidgets(node: UiNode, linkedNames: Set<string>): Record<string, unkn
     used.add(i)
     if (UI_ONLY_WIDGETS.has(name)) continue
     if (linkedNames.has(name)) continue
-    inputs[name] = values[i]
+    setInputValue(inputs, name, values[i])
   }
 
   // Leftover values → unlinked inputs: type match first, then declaration order
@@ -240,14 +364,14 @@ function mapWidgets(node: UiNode, linkedNames: Set<string>): Record<string, unkn
       (inp) =>
         inp?.name &&
         !linkedNames.has(inp.name) &&
-        !(inp.name in inputs) &&
+        !Object.prototype.hasOwnProperty.call(inputs, inp.name) &&
         !UI_ONLY_WIDGETS.has(inp.name)
     )
     const deferred: typeof candidates = []
     for (const inp of candidates) {
       const li = leftovers.findIndex((idx) => widgetValueMatchesType(inp.type, values[idx]))
       if (li >= 0) {
-        inputs[inp.name] = values[leftovers[li]]
+        setInputValue(inputs, inp.name, values[leftovers[li]])
         leftovers.splice(li, 1)
       } else {
         deferred.push(inp)
@@ -255,32 +379,120 @@ function mapWidgets(node: UiNode, linkedNames: Set<string>): Record<string, unkn
     }
     for (const inp of deferred) {
       if (!leftovers.length) break
-      inputs[inp.name] = values[leftovers.shift()!]
+      setInputValue(inputs, inp.name, values[leftovers.shift()!])
     }
   }
 
   return inputs
 }
 
+function extractPrimitiveValue(node: UiNode): { found: boolean; value?: unknown } {
+  const raw = node.widgets_values
+  if (Array.isArray(raw)) {
+    if (raw.length > 0) return { found: true, value: raw[0] }
+  } else if (isNamedWidgetMap(raw)) {
+    const obj = raw
+    const preferred = [
+      'value',
+      'primitive',
+      'text',
+      'string',
+      'number',
+      'int',
+      'float',
+      'seed',
+      'boolean'
+    ]
+    for (const key of preferred) {
+      if (Object.prototype.hasOwnProperty.call(obj, key)) {
+        return { found: true, value: obj[key] }
+      }
+    }
+    if (Array.isArray(node.widgets)) {
+      for (const w of node.widgets) {
+        const name = w?.name
+        if (name && Object.prototype.hasOwnProperty.call(obj, name)) {
+          return { found: true, value: obj[name] }
+        }
+      }
+    }
+    const keys = Object.keys(obj)
+      .filter((k) => !UNSAFE_INPUT_KEYS.has(k))
+      .sort()
+    const fallbackKey = keys.find((k) => !UI_ONLY_WIDGETS.has(k))
+    if (fallbackKey) return { found: true, value: obj[fallbackKey] }
+  }
+  if (node.widgets_values === undefined && node.properties) {
+    if (Object.prototype.hasOwnProperty.call(node.properties, 'value')) {
+      return { found: true, value: node.properties.value }
+    }
+  }
+  return { found: false }
+}
+
+interface LinkOrigin {
+  id: string
+  slot: number
+  type?: string
+}
+
+type ResolvedOrigin =
+  { kind: 'link'; nodeId: string; slot: number } | { kind: 'value'; value: unknown }
+
+function normalizeTypeName(type: string | undefined): string {
+  return String(type || '')
+    .trim()
+    .toUpperCase()
+}
+
+function typesCompatible(a: string | undefined, b: string | undefined): boolean {
+  const na = normalizeTypeName(a)
+  const nb = normalizeTypeName(b)
+  if (!na || !nb) return false
+  if (na === nb || na === '*' || nb === '*') return true
+  const pa = na
+    .split(/[,|]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const pb = nb
+    .split(/[,|]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  return pa.some((part) => pb.includes(part))
+}
+
 /**
- * Resolve a link origin through Reroute / muted / Note chains to the
- * nearest executable source node+slot.
+ * Resolve a link origin through Reroute / bypassed / PrimitiveNode chains to
+ * either the nearest executable source node+slot or a PrimitiveNode literal.
+ *
+ * Muted nodes (mode 2) are removed from the graph and must never act as a
+ * bypass passthrough. Bypassed nodes (mode 4) reconnect by type when metadata
+ * is available, falling back to same-index routing only when types are absent.
  */
 function resolveLinkOrigin(
   originId: string,
   originSlot: number,
   nodesById: Map<string, UiNode>,
-  links: Map<number, [string, number]>,
-  seen = new Set<string>()
-): [string, number] | null {
+  links: Map<number, LinkOrigin>,
+  seen = new Set<string>(),
+  typeHint?: string
+): ResolvedOrigin | null {
   const key = `${originId}:${originSlot}`
   if (seen.has(key)) return null
   seen.add(key)
 
   const node = nodesById.get(originId)
   if (!node) return null
-  if (!isNonExecutable(node.type) && node.mode !== 2 && node.mode !== 4) {
-    return [originId, originSlot]
+  // Muted nodes are removed from execution — never pass links or values through.
+  if (node.mode === 2) return null
+
+  if (isPrimitiveNodeType(node.type)) {
+    const primitive = extractPrimitiveValue(node)
+    return primitive.found ? { kind: 'value', value: primitive.value } : null
+  }
+
+  if (!isNonExecutable(node.type) && node.mode !== 4) {
+    return { kind: 'link', nodeId: originId, slot: originSlot }
   }
 
   // Reroute: single in, single out — follow its input link
@@ -288,33 +500,64 @@ function resolveLinkOrigin(
     const inLink = node.inputs?.[0]?.link
     if (inLink != null) {
       const prev = links.get(Number(inLink))
-      if (prev) return resolveLinkOrigin(prev[0], prev[1], nodesById, links, seen)
+      if (prev) {
+        return resolveLinkOrigin(prev.id, prev.slot, nodesById, links, seen, prev.type || typeHint)
+      }
     }
     return null
   }
 
-  // Muted / bypassed: ComfyUI bypass reconnects same-index inputs → outputs
-  if (node.mode === 2 || node.mode === 4) {
-    // Try to find an input with a live link matching this output slot
+  // Bypassed executable node: reconnect output to a matching input link.
+  if (!isNonExecutable(node.type) && node.mode === 4) {
     const inputs = node.inputs || []
-    const inLink = inputs[Math.min(originSlot, inputs.length - 1)]?.link
-    if (inLink != null) {
+    if (!inputs.length) return null
+    const follow = (inLink: number | null | undefined): ResolvedOrigin | null => {
+      if (inLink == null) return null
       const prev = links.get(Number(inLink))
-      if (prev) return resolveLinkOrigin(prev[0], prev[1], nodesById, links, seen)
+      if (!prev) return null
+      return resolveLinkOrigin(prev.id, prev.slot, nodesById, links, seen, prev.type || typeHint)
     }
+    const outInfo = Array.isArray(node.outputs) ? node.outputs[originSlot] : undefined
+    const outputType = normalizeTypeName(outInfo?.type || typeHint)
+    if (!outputType) {
+      // No type metadata: preserve the legacy same-index (clamped) fallback.
+      const idx = Math.min(originSlot, inputs.length - 1)
+      return follow(inputs[idx]?.link)
+    }
+    const sameIndex = inputs[originSlot]
+    if (sameIndex) {
+      const sameLink = sameIndex.link != null ? links.get(Number(sameIndex.link)) : undefined
+      const sameType = normalizeTypeName(sameIndex.type || sameLink?.type)
+      if (!sameType || typesCompatible(sameType, outputType)) return follow(sameIndex.link)
+    }
+    for (const inp of inputs) {
+      if (!inp || inp.link == null) continue
+      const prev = links.get(Number(inp.link))
+      if (!prev) continue
+      const inputType = normalizeTypeName(inp.type || prev.type)
+      if (inputType && typesCompatible(inputType, outputType)) return follow(inp.link)
+    }
+    return null
   }
 
   return null
 }
 
 export function uiWorkflowToApiPrompt(wf: UiWorkflow): ApiPrompt {
+  const subErr = subgraphWorkflowError(wf)
+  if (subErr) throw new Error(subErr)
   const prompt: ApiPrompt = {}
 
-  const links = new Map<number, [string, number]>()
+  const links = new Map<number, LinkOrigin>()
   for (const link of wf.links || []) {
     if (!Array.isArray(link) || link.length < 4) continue
-    const [linkId, originId, originSlot] = link as number[]
-    links.set(Number(linkId), [String(originId), Number(originSlot || 0)])
+    const [linkId, originId, originSlot] = link as Array<number | string>
+    const rawType = link.length > 5 ? link[5] : undefined
+    links.set(Number(linkId), {
+      id: String(originId),
+      slot: Number(originSlot || 0),
+      type: typeof rawType === 'string' ? rawType : undefined
+    })
   }
 
   const nodesById = new Map<string, UiNode>()
@@ -334,15 +577,29 @@ export function uiWorkflowToApiPrompt(wf: UiWorkflow): ApiPrompt {
     for (const input of node.inputs || []) {
       if (input.link != null && links.has(Number(input.link))) {
         const origin = links.get(Number(input.link))!
-        const resolved = resolveLinkOrigin(origin[0], origin[1], nodesById, links)
+        const resolved = resolveLinkOrigin(
+          origin.id,
+          origin.slot,
+          nodesById,
+          links,
+          new Set(),
+          origin.type
+        )
         if (resolved) {
-          inputs[input.name] = resolved
+          if (resolved.kind === 'link') {
+            setInputValue(inputs, input.name, [resolved.nodeId, resolved.slot])
+          } else {
+            setInputValue(inputs, input.name, resolved.value)
+          }
           linkedNames.add(input.name)
         }
       }
     }
 
-    Object.assign(inputs, mapWidgets(node, linkedNames))
+    const mapped = mapWidgets(node, linkedNames)
+    for (const [name, value] of Object.entries(mapped)) {
+      setInputValue(inputs, name, value)
+    }
 
     prompt[nodeId] = {
       class_type: node.type,
@@ -354,8 +611,13 @@ export function uiWorkflowToApiPrompt(wf: UiWorkflow): ApiPrompt {
 }
 
 export function toApiPrompt(raw: unknown): ApiPrompt {
+  const subErr = subgraphWorkflowError(raw)
+  if (subErr) throw new Error(subErr)
   if (isApiPrompt(raw)) return raw
   if (isUiWorkflow(raw)) {
+    if ((raw.nodes || []).length === 0) {
+      throw new Error('UI workflow is empty: nodes[] must contain at least one node')
+    }
     const api = uiWorkflowToApiPrompt(raw)
     if (!Object.keys(api).length) throw new Error('UI workflow has no executable nodes')
     return api

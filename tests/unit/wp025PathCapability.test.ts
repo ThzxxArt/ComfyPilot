@@ -72,6 +72,66 @@ describe('PathCapability (0.2.5 WP10)', () => {
     pathCapabilities.issue(dir, 'write', 'picker')
     expect(pathCapabilities.covers(join(dir, 'new-file.bin'), 'write')).toBe(true)
     expect(pathCapabilities.covers(join(root, 'elsewhere.bin'), 'write')).toBe(false)
+    // A nested write target under a not-yet-existing picked root is valid.
+    pathCapabilities.issue(join(root, 'future-root'), 'write', 'picker')
+    expect(pathCapabilities.covers(join(root, 'future-root', 'a', 'b.bin'), 'write')).toBe(true)
+    expect(pathCapabilities.covers(join(root, 'other-root', 'b.bin'), 'write')).toBe(false)
+  })
+
+  it('rejects symlink write targets inside an approved root (0.2.7 WP2)', () => {
+    const approved = join(root, 'approved')
+    const outside = join(root, 'outside')
+    mkdirSync(approved)
+    mkdirSync(outside)
+    const outsideFile = join(outside, 'secret.txt')
+    writeFileSync(outsideFile, 'secret')
+    const insideFile = join(approved, 'inside.txt')
+    writeFileSync(insideFile, 'ok')
+    const linkOutside = join(approved, 'link-outside.txt')
+    const dangling = join(approved, 'dangling.txt')
+    const linkInside = join(approved, 'link-inside.txt')
+    symlinkSync(outsideFile, linkOutside)
+    symlinkSync(join(outside, 'missing-target.txt'), dangling)
+    symlinkSync(insideFile, linkInside)
+    const linkDir = join(approved, 'linked-dir')
+    symlinkSync(outside, linkDir)
+
+    pathCapabilities.issue(approved, 'write', 'picker')
+    // Existing regular files and new files stay writable.
+    expect(pathCapabilities.covers(insideFile, 'write')).toBe(true)
+    expect(pathCapabilities.covers(join(approved, 'new.txt'), 'write')).toBe(true)
+    // Existing symlinks are rejected even when their target is inside.
+    expect(pathCapabilities.covers(linkOutside, 'write')).toBe(false)
+    expect(pathCapabilities.covers(dangling, 'write')).toBe(false)
+    expect(pathCapabilities.covers(linkInside, 'write')).toBe(false)
+    // A symlinked parent pointing outside must not fall back to its lexical
+    // parent (the approved root) and pass.
+    expect(pathCapabilities.covers(join(linkDir, 'new.txt'), 'write')).toBe(false)
+  })
+
+  it('requires matching instanceId for instance-scoped capabilities', () => {
+    const dir = join(root, 'instance-scoped')
+    mkdirSync(dir)
+    pathCapabilities.issue(dir, 'write', 'instance', { instanceId: 'inst-a' })
+    expect(pathCapabilities.covers(join(dir, 'a.bin'), 'write', { instanceId: 'inst-a' })).toBe(
+      true
+    )
+    // Missing or mismatched instanceId must not pass.
+    expect(pathCapabilities.covers(join(dir, 'a.bin'), 'write')).toBe(false)
+    expect(pathCapabilities.covers(join(dir, 'a.bin'), 'write', { instanceId: 'inst-b' })).toBe(
+      false
+    )
+    expect(pathCapabilities.rootsFor('write')).not.toContain(dir)
+    expect(pathCapabilities.rootsFor('write', { instanceId: 'inst-a' })).toContain(dir)
+
+    // Global capabilities (no instanceId) remain valid with or without one.
+    const globalDir = join(root, 'global-scope')
+    mkdirSync(globalDir)
+    pathCapabilities.issue(globalDir, 'write', 'picker')
+    expect(pathCapabilities.covers(join(globalDir, 'x.bin'), 'write')).toBe(true)
+    expect(
+      pathCapabilities.covers(join(globalDir, 'x.bin'), 'write', { instanceId: 'inst-a' })
+    ).toBe(true)
   })
 
   it('refuses a symlinked root for output/export operations', () => {

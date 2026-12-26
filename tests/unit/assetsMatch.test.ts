@@ -24,6 +24,11 @@ const links = new Map<string, { workflowId: string; workflowName?: string }>()
 vi.mock('../../src/main/services/workflow', () => ({
   lookupPromptWorkflowLink: (pid: string) => links.get(pid)
 }))
+vi.mock('../../src/main/services/proxy', () => ({
+  // Delegate to the test's global fetch mock while still asserting that every
+  // assets request goes through the configured proxy layer.
+  proxyFetch: (url: string, init?: RequestInit) => fetch(url, init)
+}))
 
 import { matchAssetsByFileName } from '../../src/main/services/assetsApi'
 
@@ -111,13 +116,27 @@ describe('matchAssetsByFileName (0.1.14)', () => {
     })
   })
 
-  it('keeps absolute preview URLs untouched', async () => {
+  it('drops external preview URLs but keeps same-origin absolute URLs', async () => {
     handler = () =>
       json({
         assets: [{ id: 'a', name: 'x.exr', preview_url: 'https://cdn.example/x.webp' }]
       })
     const r = await matchAssetsByFileName('inst-a', 'x.exr')
-    expect(r![0].previewUrl).toBe('https://cdn.example/x.webp')
+    expect(r![0].previewUrl).toBeUndefined()
+
+    handler = () =>
+      json({ assets: [{ id: 'bad', name: 'bad.png', preview_url: 'https://[invalid' }] })
+    const malformed = await matchAssetsByFileName('inst-a', 'bad.png')
+    expect(malformed![0].previewUrl).toBeUndefined()
+
+    handler = () =>
+      json({
+        assets: [
+          { id: 'b', name: 'y.png', preview_url: 'http://127.0.0.1:8188/api/assets/b/content' }
+        ]
+      })
+    const same = await matchAssetsByFileName('inst-a', 'y.png')
+    expect(same![0].previewUrl).toBe('http://127.0.0.1:8188/api/assets/b/content')
   })
 
   it('resolves the workflow attribution through the local sidecar', async () => {
@@ -148,5 +167,22 @@ describe('matchAssetsByFileName (0.1.14)', () => {
       })
     const r = await matchAssetsByFileName('inst-a', 'dup.png')
     expect(r).toHaveLength(5)
+  })
+
+  it('handles missing optional fields, non-array assets and relative preview paths', async () => {
+    handler = () => json({ total: 0 })
+    expect(await matchAssetsByFileName('inst-a', 'none.png')).toEqual([])
+
+    handler = () =>
+      json({
+        assets: [
+          { id: 'asset-noname', preview_url: 'api/assets/asset-noname/content' },
+          { name: 'missing-id.png' }
+        ]
+      })
+    const r = await matchAssetsByFileName('inst-a', 'x.png')
+    expect(r).toHaveLength(1)
+    expect(r![0].name).toBe('')
+    expect(r![0].previewUrl).toBe('http://127.0.0.1:8188/api/assets/asset-noname/content')
   })
 })

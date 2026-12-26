@@ -194,7 +194,7 @@ export default {
     networkModePrivate: 'Private (private)',
     networkModeOffline: 'Offline (offline)',
     networkModePersonalCloud: 'Personal cloud (personal_cloud)',
-    security: 'Security policy (Manager semantics)',
+    security: 'ComfyPilot install policy',
     securityLevelLabel: 'ComfyPilot install policy',
     securityLevelHint:
       'This is ComfyPilot’s own install gate, not ComfyUI-Manager’s security_level. strong blocks all remote node installs; change Manager’s level from the instance detail config.ini card.',
@@ -377,11 +377,11 @@ export default {
     managerLegacy: 'Legacy config',
     managerNextLaunch: 'Applies on the next start; the file is backed up before writing.',
     managerSaved: 'Manager config updated (applies on next start)',
-    managerInstall: 'Install Manager 4.4.2 (pip)',
-    managerInstallConfirmTitle: 'Install ComfyUI-Manager 4.4.2?',
+    managerInstall: 'Install Manager 4.7 (pip)',
+    managerInstallConfirmTitle: 'Install ComfyUI-Manager 4.7?',
     managerInstallConfirmBody:
-      'This runs pip install comfyui-manager==4.4.2 in the instance environment through your configured mirror/proxy. Nothing is installed silently; a failed upgrade is rolled back to the previously installed version when possible. It takes effect on the next start.',
-    managerInstalled: 'ComfyUI-Manager 4.4.2 installed',
+      'This runs pip install comfyui-manager==4.7 in the instance environment through your configured mirror/proxy. Nothing is installed silently; a failed upgrade is rolled back to the previously installed version when possible. It takes effect on the next start.',
+    managerInstalled: 'ComfyUI-Manager 4.7 installed',
     managerInstallFailed: 'Manager install failed: {error} ({rollback})',
     managerRolledBack: 'previous version restored',
     managerRollbackUnavailable: 'no previous pip version to restore',
@@ -1545,11 +1545,13 @@ export default {
       'install-path': 'ComfyUI installation path',
       python: 'Python interpreter',
       venv: 'Virtual environment',
+      'venv-base': 'Venv base interpreter',
       pip: 'pip availability',
       torch: 'PyTorch & CUDA',
       'runtime-integrity': 'Managed Python runtime',
       'models-dir': 'Models directory',
       'custom-nodes': 'custom_nodes directory',
+      'impact-pack-config': 'Impact Pack config',
       'extra-paths': 'extra_model_paths.yaml',
       port: 'Listen address / port',
       'cn-count': 'Custom node packs',
@@ -1558,19 +1560,24 @@ export default {
       'download-dir': 'Download directory',
       registry: 'Comfy Registry connectivity',
       manager: 'ComfyUI-Manager flag',
+      'manager-v4': 'ComfyUI-Manager v4 config',
       metadata: 'PNG metadata (workflow attribution)',
       requirements: 'requirements.txt'
     },
     suggestions: {
       'install-path': 'Set the ComfyUI root folder in the instance settings.',
-      python: '0.2.0 supports Python 3.13.x only — run the migration wizard on the instance page.',
+      python:
+        'ComfyPilot defaults to and validates Python 3.13.x (ComfyUI 0.50 upstream recommends 3.12–3.14) — run the migration wizard on the instance page.',
       venv: 'The venv is not Python 3.13 — run the migration wizard.',
+      'venv-base':
+        'The venv base interpreter is outside the managed runtime or a supported location — repair/recreate the environment.',
       pip: 'pip is missing (uv venvs ship without it). The one-click fix seeds it with ensurepip.',
       torch: 'Install a torch build matching your GPU driver (cu130 recommended for NVIDIA 20+).',
-      'runtime-integrity':
-        '0.2.x supports Python 3.13.x only — download the managed 3.13.18 runtime.',
+      'runtime-integrity': '0.2.x defaults to and uses the managed Python 3.13.18 runtime.',
       'models-dir': 'Create models/ under the ComfyUI root or configure extra_model_paths.yaml.',
       'custom-nodes': 'Create custom_nodes/ or check the instance path.',
+      'impact-pack-config':
+        'Impact Pack config is missing or broken; one-click fix recreates a default impact-pack.ini.',
       'extra-paths': 'Add extra_model_paths.yaml if you share models with A1111/Forge.',
       port: 'The port is in use — stop the conflicting process or choose another port.',
       'cn-count': 'Remove or repair node-pack directories without __init__.py / pyproject.toml.',
@@ -1578,6 +1585,8 @@ export default {
       'disk-output': 'Low disk space — clean the output directory or free some space.',
       registry: 'Check proxy/firewall or set the GitHub/HF endpoint in Settings.',
       manager: 'Enable the Manager launch template if you use it.',
+      'manager-v4':
+        'Check user/__manager/config.ini; ComfyUI-Manager 4.7 can be installed/updated from the instance page.',
       metadata: 'With --disable-metadata, output PNGs do not embed the workflow.',
       requirements:
         'requirements.txt is missing under the ComfyUI root; dependencies cannot be repaired automatically.'
@@ -1650,7 +1659,11 @@ export default {
     fPreviewSize: 'Preview size',
     fCache: 'Cache mode',
     fCacheLru: 'LRU entries',
-    fCacheRam: 'Cache RAM (GB)',
+    fCacheRam: 'Cache RAM (active threshold, GB)',
+    fCacheRamInactive: 'Cache RAM (inactive threshold, GB, 0.48+)',
+    fMaxConcurrent: 'Max concurrent workflows (0.48+)',
+    cacheRamNote:
+      'ComfyUI 0.48+ accepts two --cache-ram thresholds (active/inactive); --max-concurrent-workflows allows multiple workflows in flight and needs more VRAM/RAM.',
     fAttention: 'Attention backend',
     fUpcast: 'Attention upcast',
     fDisableXformers: 'Disable xformers',
@@ -1856,7 +1869,7 @@ export default {
   },
   attention: {
     title: 'Attention acceleration',
-    subtitle: 'SageAttention / xFormers status, install and launch switches',
+    subtitle: 'SageAttention / Comfy Kitchen / xFormers status, self-test and launch switches',
     probe: 'Probe again',
     probeHint: 'Run “Environment probe” first to read Python / torch and installed packages.',
     selfTest: 'Self-test',
@@ -1868,15 +1881,28 @@ export default {
     reinstall: 'Reinstall',
     noVersion: 'not installed',
     useSage: 'Launch with SageAttention',
+    useCk: 'Launch with Comfy Kitchen',
     disableXformers: 'Disable xFormers',
     saved: 'Launch configuration saved',
     pass: 'pass',
     fail: 'fail',
+    currentBackend: 'Current launch backend: {backend}',
     sageHint:
       'Requires SageAttention 2.2+. Automatic install is Windows + NVIDIA + cu130 + torch 2.10+ only; mutually exclusive with other attention backends.',
+    ckHint:
+      'Comfy Kitchen ships as a ComfyUI requirement; --use-ck-attention enables INT8 attention. Spark is a workflow node (Model Sparse Attention), not a launch flag.',
     xformersHint:
       'ComfyUI enables xFormers automatically; disable it when unstable. After installing, require a passing self-test before relying on it.',
     restartHint: 'Restart the instance after changing the launch backend.',
+    backends: {
+      default: 'Default / automatic',
+      split: 'Split cross attention',
+      quad: 'Sub-quad cross attention',
+      pytorch: 'PyTorch SDPA',
+      sage: 'SageAttention',
+      flash: 'FlashAttention',
+      ck: 'Comfy Kitchen'
+    },
     status: {
       unknown: 'not probed',
       notInstalled: 'not installed',

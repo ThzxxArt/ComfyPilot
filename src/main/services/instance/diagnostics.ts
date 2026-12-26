@@ -143,8 +143,8 @@ export async function exportDiagnostics(
   if (config) {
     const base = ctx.baseUrlOf(config)
     for (const [file, path] of [
-      ['system-stats.json', '/system_stats'],
-      ['features.json', '/features']
+      ['system-stats.json', '/api/system_stats'],
+      ['features.json', '/api/features']
     ] as const) {
       try {
         const res = await fetch(`${base}${path}`, { signal: AbortSignal.timeout(2500) })

@@ -6,6 +6,7 @@ import { resolveEffectiveInstance } from '@shared/instanceLayout'
 import { comfyChildEnv } from '../childEnv'
 import { parseStartupIssues } from '../startupIssues'
 import { loadInstanceConfigs, loadSettings, userDataDir } from '../db'
+import { isChildAlive } from './liveness'
 import type { InstanceServiceContext } from './types'
 
 /**
@@ -22,7 +23,7 @@ export async function runStartupSelfCheck(
   const config = loadInstanceConfigs().find((c) => c.id === id)
   if (!config) throw new Error(`Instance not found: ${id}`)
   const rt = ctx.ensureRuntime(config)
-  const running = Boolean(rt.process && rt.process.exitCode === null)
+  const running = Boolean(rt.process && isChildAlive(rt.process))
   if (!existsSync(join(config.path, 'main.py'))) {
     throw new Error(`main.py not found under ${config.path}`)
   }

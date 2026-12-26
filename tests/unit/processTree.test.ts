@@ -32,6 +32,7 @@ function fakeChild(pid = 42) {
   return {
     pid,
     exitCode: null as number | null,
+    signalCode: null as string | null,
     kills,
     listeners,
     kill(sig: string) {
@@ -194,6 +195,56 @@ describe('killProcessTree', () => {
       await p
       expect(Date.now() - started).toBeGreaterThanOrEqual(40)
       expect(child.kills).toEqual(['SIGKILL'])
+    } finally {
+      Object.defineProperty(process, 'platform', { value: real, configurable: true })
+    }
+  })
+
+  it('resolves immediately when the child was signal-killed (exitCode null)', async () => {
+    const real = process.platform
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+    try {
+      // Own pid stays "alive" via kill(0), so only signalCode proves the child
+      // is gone. The old poll checked exitCode alone and waited the full 3s.
+      const child = fakeChild(process.pid)
+      child.exitCode = null
+      child.signalCode = 'SIGKILL'
+      const started = Date.now()
+      await killProcessTree(child as never, { waitMs: 3000 })
+      expect(Date.now() - started).toBeLessThan(500)
+    } finally {
+      Object.defineProperty(process, 'platform', { value: real, configurable: true })
+    }
+  })
+
+  it('does not signal a signal-exited child during a graceful kill', async () => {
+    const real = process.platform
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+    try {
+      const child = fakeChild()
+      child.exitCode = null
+      child.signalCode = 'SIGTERM'
+      const started = Date.now()
+      await killProcessTree(child as never, { graceMs: 500, waitMs: 0 })
+      expect(Date.now() - started).toBeLessThan(250)
+      expect(child.kills).toEqual([])
+    } finally {
+      Object.defineProperty(process, 'platform', { value: real, configurable: true })
+    }
+  })
+
+  it('does not signal a signal-exited child handle on Windows', async () => {
+    const real = process.platform
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    h.execCalls = []
+    try {
+      const child = fakeChild(process.pid)
+      child.exitCode = null
+      child.signalCode = 'SIGKILL'
+      const started = Date.now()
+      await killProcessTree(child as never, { waitMs: 3000 })
+      expect(Date.now() - started).toBeLessThan(500)
+      expect(child.kills).toEqual([])
     } finally {
       Object.defineProperty(process, 'platform', { value: real, configurable: true })
     }

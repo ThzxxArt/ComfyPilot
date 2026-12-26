@@ -1,5 +1,5 @@
 /**
- * ComfyUI-Manager v4.4 integration (0.2.5 WP4).
+ * ComfyUI-Manager v4.7 integration (0.2.5 WP4; version pin refreshed 0.2.7).
  *
  * Manager moved its config to `user/__manager/config.ini` in v3.38. Reading a
  * hardcoded `user/default/ComfyUI-Manager` path made the UI show stale/missing
@@ -33,6 +33,8 @@ const execFileAsync = promisify(execFile)
 
 const SECURITY_LEVELS: ManagerSecurityLevel[] = ['strong', 'normal', 'normal-', 'weak']
 const NETWORK_MODES: ManagerNetworkMode[] = ['public', 'private', 'offline', 'personal_cloud']
+/** ComfyUI 0.50's manager_requirements.txt pins this release. */
+export const MANAGER_RECOMMENDED_VERSION = '4.7'
 
 export interface ParsedManagerConfig {
   securityLevel?: ManagerSecurityLevel
@@ -82,7 +84,7 @@ export function parseManagerConfig(text: string): ParsedManagerConfig {
 /**
  * Update ONLY the requested keys in `[default]`, preserving comments, unknown
  * keys, key order and the file's original newline style. `%` is never
- * interpreted (Manager 4.4.2 treats it literally).
+ * interpreted (Manager 4.4+ treats it literally).
  */
 export function updateManagerConfigText(
   text: string,
@@ -239,18 +241,19 @@ export async function getManagerInfo(config: ComfyInstanceConfig): Promise<Manag
     warnings.push('legacy Manager config still exists at user/default/ComfyUI-Manager')
   }
   if (legacyConfig && !newConfig) {
-    warnings.push('legacy Manager path in use — v4.4 migrates to user/__manager on next start')
+    warnings.push('legacy Manager path in use — v4 migrates to user/__manager on next start')
   }
   if (gitInstalled && pipVersion) {
     warnings.push('Manager is installed both via pip and git — remove one to avoid version drift')
   }
-  if (
-    installed &&
-    version &&
-    /^v?4\./.test(version) === false &&
-    !/^3\.(3[89]|[4-9]\d)/.test(version)
-  ) {
-    warnings.push(`Manager ${version} predates the v4.4 API/security model`)
+  if (installed && version) {
+    const m = version.trim().match(/^v?(\d+)\.(\d+)/)
+    const major = m ? Number(m[1]) : -1
+    const minor = m ? Number(m[2]) : -1
+    // Every release before 4.4 lacks the current v4 API/security model. The
+    // old regex accidentally exempted 3.38–3.99 and 4.0–4.3.
+    const predates44 = !m || major < 3 || major === 3 || (major === 4 && minor < 4)
+    if (predates44) warnings.push(`Manager ${version} predates the v4.4 API/security model`)
   }
   const snapshotsDir = join(paths.managerDir, 'snapshots')
 
@@ -270,23 +273,31 @@ export async function getManagerInfo(config: ComfyInstanceConfig): Promise<Manag
 }
 
 /**
- * Explicit pip install of ComfyUI-Manager 4.4.2 (0.2.5 WP4). Never silent:
- * the renderer must confirm first, pip runs through the normal mirror/proxy
- * pipeline, and a failed upgrade is rolled back to the previously installed
- * version when one is known.
+ * Explicit pip install of ComfyUI-Manager 4.7 (0.2.5 WP4; pin refreshed 0.2.7).
+ * Never silent: the renderer must confirm first, pip runs through the normal
+ * mirror/proxy pipeline, and a failed upgrade is rolled back to the
+ * previously installed version when one is known.
  */
 export async function installManagerV4(config: ComfyInstanceConfig): Promise<ManagerInstallResult> {
-  const target = 'comfyui-manager==4.4.2'
+  const target = `comfyui-manager==${MANAGER_RECOMMENDED_VERSION}`
   const before = await getManagerInfo(config)
-  if (before.source === 'pip' && before.version === '4.4.2') {
-    return { ok: true, info: before, message: 'ComfyUI-Manager 4.4.2 is already installed' }
+  if (before.source === 'pip' && before.version === MANAGER_RECOMMENDED_VERSION) {
+    return {
+      ok: true,
+      info: before,
+      message: `ComfyUI-Manager ${MANAGER_RECOMMENDED_VERSION} is already installed`
+    }
   }
   const { pipOpsService } = await import('./pipOps')
   const result = await pipOpsService.installSpec(config.id, target)
   invalidatePipCache(config)
   if (!result.ok) {
     let rolledBack = false
-    if (before.source === 'pip' && before.version && before.version !== '4.4.2') {
+    if (
+      before.source === 'pip' &&
+      before.version &&
+      before.version !== MANAGER_RECOMMENDED_VERSION
+    ) {
       try {
         const rollback = await pipOpsService.installSpec(
           config.id,
@@ -302,7 +313,7 @@ export async function installManagerV4(config: ComfyInstanceConfig): Promise<Man
     return {
       ok: false,
       info,
-      message: result.error || 'pip install comfyui-manager==4.4.2 failed',
+      message: result.error || `pip install comfyui-manager==${MANAGER_RECOMMENDED_VERSION} failed`,
       rolledBack
     }
   }

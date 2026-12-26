@@ -21,7 +21,7 @@ export interface EnvProbe {
   errors: string[]
 }
 
-/** One optional attention package after an in-venv self-test (0.2.6). */
+/** One optional attention package after an in-venv self-test (0.2.6+). */
 export interface AttentionSelfTestPackage {
   installed: boolean
   version?: string
@@ -29,7 +29,7 @@ export interface AttentionSelfTestPackage {
   error?: string
 }
 
-/** Fixed-script SageAttention / xFormers probe result (0.2.6). */
+/** Fixed-script attention probe result (0.2.6; Comfy Kitchen added in 0.2.7). */
 export interface AttentionSelfTestResult {
   ok: boolean
   testedAt: number
@@ -41,6 +41,7 @@ export interface AttentionSelfTestResult {
   cudaAvailable: boolean
   sageattention: AttentionSelfTestPackage
   xformers: AttentionSelfTestPackage
+  comfyKitchen: AttentionSelfTestPackage
   error?: string
 }
 

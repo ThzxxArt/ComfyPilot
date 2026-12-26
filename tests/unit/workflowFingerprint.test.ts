@@ -85,6 +85,49 @@ describe('fingerprintOf (0.1.11)', () => {
     expect(fingerprintOfWorkflowFile(aPath)).toBe(fingerprintOf(uiGraph(42)))
     expect(fingerprintOfWorkflowFile(join(ROOT, 'wf', 'nope.json'))).toBeNull()
   })
+
+  it('uses the same workflow-first PNG selection as workflow.ts and falls back to prompt', () => {
+    const dir = join(ROOT, 'wf-fp-selection')
+    mkdirSync(dir, { recursive: true })
+    const pngPath = join(dir, 'both.png')
+    const pngWith = (pairs: Array<[string, string]>): Buffer => {
+      const chunks: Buffer[] = [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])]
+      const ihdr = Buffer.alloc(25)
+      ihdr.writeUInt32BE(13, 0)
+      ihdr.write('IHDR', 4, 'ascii')
+      ihdr.writeUInt32BE(1, 8)
+      ihdr.writeUInt32BE(1, 12)
+      chunks.push(ihdr)
+      for (const [k, v] of pairs) {
+        const text = Buffer.from(`${k}\0${v}`, 'utf-8')
+        const len = Buffer.alloc(4)
+        len.writeUInt32BE(text.length, 0)
+        chunks.push(len, Buffer.from('tEXt', 'ascii'), text, Buffer.alloc(4))
+      }
+      const iend = Buffer.alloc(12)
+      iend.write('IEND', 4, 'ascii')
+      chunks.push(iend)
+      return Buffer.concat(chunks)
+    }
+    writeFileSync(
+      pngPath,
+      pngWith([
+        ['workflow', JSON.stringify(uiGraph(42))],
+        ['prompt', JSON.stringify(toApiPrompt(uiGraph(99)))]
+      ])
+    )
+    expect(fingerprintOfWorkflowFile(pngPath)).toBe(fingerprintOf(uiGraph(42)))
+
+    const brokenWorkflowPng = join(dir, 'broken-workflow.png')
+    writeFileSync(
+      brokenWorkflowPng,
+      pngWith([
+        ['workflow', '{not-json'],
+        ['prompt', JSON.stringify(toApiPrompt(uiGraph(99)))]
+      ])
+    )
+    expect(fingerprintOfWorkflowFile(brokenWorkflowPng)).toBe(fingerprintOf(uiGraph(99)))
+  })
 })
 
 describe('lookupWorkflowByFingerprint (0.1.11)', () => {

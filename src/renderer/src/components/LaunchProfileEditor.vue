@@ -289,7 +289,26 @@ function errorText(e: { code: string; flag?: string }): string {
         <NFormItem :label="t('launchArgs.fCacheRam')" class="pe-field">
           <NInputNumber v-model:value="profile.cacheRam" :min="0" :max="4096" clearable />
         </NFormItem>
+        <NFormItem :label="t('launchArgs.fCacheRamInactive')" class="pe-field">
+          <NInputNumber
+            v-model:value="profile.cacheRamInactive"
+            :min="0"
+            :max="4096"
+            :disabled="profile.cacheRam == null"
+            clearable
+          />
+        </NFormItem>
+        <NFormItem :label="t('launchArgs.fMaxConcurrent')" class="pe-field">
+          <NInputNumber
+            v-model:value="profile.maxConcurrentWorkflows"
+            :min="1"
+            :max="100000"
+            :precision="0"
+            clearable
+          />
+        </NFormItem>
       </div>
+      <NText depth="3" class="pe-hint">{{ t('launchArgs.cacheRamNote') }}</NText>
     </section>
 
     <section class="pe-section">

@@ -17,6 +17,7 @@ import { isPathInside, normalizePathEverySegment } from '../security'
 import { assertSafeGitUrl, applyGithubMirror, assertSafeBranch } from '../installer'
 import { comfyChildEnv } from '../childEnv'
 import { isPipOpActive, pipStageFromLine } from '../pipOps'
+import { acquireEnvLock, envLockOwner } from '../envLock'
 import type { NodePackHost } from './host'
 import type {
   AfterInstallExtra,
@@ -82,7 +83,138 @@ export function assertInstallAllowed(
       )
     }
   }
-  // registry/manager allowed at normal / normal- / weak
+  // registry/manager allowed at normal / normal- / weak.
+  // Their transport URLs are never trusted from caller input — installInner
+  // resolves registry/manager repositories from the trusted channel/API only.
+}
+
+const NODE_ENV_LOCK_OWNERS = new Set(['node-install', 'node-uninstall', 'node-update'])
+
+/**
+ * Take the shared per-instance env lock for a node-pack venv mutation.
+ * Re-entrant only inside the same node-pack op (install -> afterInstall);
+ * any other owner (deps audit, pip op, repair) blocks the install instead of
+ * racing it. Callers must always release in a finally block.
+ */
+function acquireNodeEnvLock(instanceId: string | undefined, owner: string): () => void {
+  const key = instanceId || 'default'
+  const current = envLockOwner(key)
+  if (current && NODE_ENV_LOCK_OWNERS.has(current)) return () => undefined
+  return acquireEnvLock(key, owner)
+}
+
+function abortError(): Error {
+  const err = new Error('aborted')
+  err.name = 'AbortError'
+  return err
+}
+
+/**
+ * Roll back a published install directory (and any record afterInstall may
+ * already have written) when a later step fails or cancels.
+ */
+function cleanupPublishedInstall(dest: string | null, rec: NodePackRecord | null): void {
+  if (rec) {
+    try {
+      deleteNodePack(rec.id)
+    } catch {
+      /* best-effort rollback */
+    }
+  }
+  if (dest) {
+    try {
+      rmSync(dest, { recursive: true, force: true })
+    } catch {
+      /* best-effort rollback */
+    }
+  }
+}
+
+/** Compare repository URLs from catalog metadata and caller hints. */
+function normalizeRepoUrl(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '')
+    .toLowerCase()
+}
+
+/**
+ * Fail-closed Registry status lookup. Returns trusted metadata from the same
+ * response (some payloads include the repository); throws on transport/HTTP/
+ * malformed/unverified responses, banned packs, or cancellation.
+ */
+async function fetchRegistryStatus(
+  this: NodePackHost,
+  id: string,
+  opts: { signal?: AbortSignal; instanceId?: string }
+): Promise<{ repository?: string }> {
+  if (opts.signal?.aborted) throw abortError()
+  const { session } = await import('electron')
+  let res: { ok: boolean; status: number; json: () => Promise<unknown> }
+  try {
+    res = await session.defaultSession.fetch(`${REGISTRY_API}/nodes/${encodeURIComponent(id)}`, {
+      headers: { 'User-Agent': 'ComfyPilot/0.2' },
+      signal: withAbort(8000, opts.signal)
+    })
+  } catch (e) {
+    if (isAbortError(e) || opts.signal?.aborted) throw e
+    throw codedError(
+      'REGISTRY_STATUS_FAILED',
+      `Registry status check failed for ${id}: ${e instanceof Error ? e.message : String(e)}`
+    )
+  }
+  if (!res.ok) {
+    throw codedError(
+      'REGISTRY_STATUS_FAILED',
+      `Registry status check failed for ${id}: HTTP ${res.status}`
+    )
+  }
+  let body: unknown
+  try {
+    body = await res.json()
+  } catch (e) {
+    if (isAbortError(e) || opts.signal?.aborted) throw e
+    throw codedError(
+      'REGISTRY_STATUS_INVALID',
+      `Registry status response for ${id} is not valid JSON`
+    )
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw codedError('REGISTRY_STATUS_INVALID', `Registry status response for ${id} is malformed`)
+  }
+  const payload = body as Record<string, unknown>
+  const node =
+    payload.node && typeof payload.node === 'object' && !Array.isArray(payload.node)
+      ? (payload.node as Record<string, unknown>)
+      : {}
+  const rawStatus = payload.status ?? node.status
+  const status = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : ''
+  if (payload.banned === true || node.banned === true || status === 'banned') {
+    throw new Error(`Node pack is banned on Registry: ${id}`)
+  }
+  if (!status) {
+    throw codedError(
+      'REGISTRY_STATUS_INVALID',
+      `Registry status response for ${id} has no verifiable status`
+    )
+  }
+  if (!['active', 'approved', 'published', 'normal', 'flagged', 'ok'].includes(status)) {
+    throw codedError(
+      'REGISTRY_STATUS_UNVERIFIED',
+      `Registry returned unverified status "${String(rawStatus)}" for ${id}`
+    )
+  }
+  if (status === 'flagged') {
+    this.opLog?.(`Registry flagged ${id} — installing anyway (warned)`, opts.instanceId)
+  }
+  const repository =
+    typeof payload.repository === 'string'
+      ? payload.repository.trim()
+      : typeof node.repository === 'string'
+        ? node.repository.trim()
+        : ''
+  return { repository: repository || undefined }
 }
 
 export async function install(
@@ -105,68 +237,76 @@ export async function install(
       'A dependency install is running for this instance — wait for it to finish'
     )
   }
-  this.emitInstallProgress({
-    phase: 'start',
-    packName: opts.id,
-    instanceId: opts.instanceId,
-    op: 'install',
-    message: `Installing ${opts.id}…`
-  })
-  // Fresh op-progress stream for the shared modal (unless the caller owns it).
-  if (!internal?.reuseStream) {
-    this.opProgressMap.delete(opts.instanceId || 'default')
-  }
-  // Pick the first step by source so the modal never shows "Download"
-  // when the user actually asked for a git install.
-  const firstStep: UpdateStepId =
-    opts.source === 'git' || opts.source === 'manager' ? 'clone' : 'download'
-  this.emitOpProgress({
-    instanceId: opts.instanceId || 'default',
-    step: firstStep,
-    status: 'running',
-    message: firstStep === 'clone' ? `Cloning ${opts.id}…` : `Downloading ${opts.id}…`,
-    packName: opts.id
-  })
-  // Reuse the outer op's controller when this install is the middle of an
-  // update (reuseStream) — arming a fresh one would abort the outer signal.
-  const signal = internal?.signal || this.beginOpAbort(opts.instanceId)
+  // Own the shared venv lock for the whole install: depsAudit/repair/pipOps
+  // must not read or write the environment while we install dependencies.
+  // Released in the outer finally even if clone/download/pip fails/cancels.
+  const releaseEnv = acquireNodeEnvLock(opts.instanceId, 'node-install')
   try {
-    const rec = await this.installInner({ ...opts, signal })
-    // Must emit 'done' — the UI hangs on the spinner/banner until it arrives.
     this.emitInstallProgress({
-      phase: 'done',
-      packName: rec.name || opts.id,
-      instanceId: opts.instanceId,
-      op: 'install',
-      message: `Installed ${rec.name || opts.id}`
-    })
-    this.emitOpProgress({
-      instanceId: opts.instanceId || 'default',
-      step: 'done',
-      status: 'done',
-      message: `Installed ${rec.name || opts.id}`
-    })
-    return rec
-  } catch (e) {
-    // Only treat as cancelled when the error itself is an AbortError —
-    // a timeout must not mask the real error.
-    const cancelled = isAbortError(e)
-    this.emitInstallProgress({
-      phase: 'error',
+      phase: 'start',
       packName: opts.id,
       instanceId: opts.instanceId,
       op: 'install',
-      message: e instanceof Error ? e.message : String(e)
+      message: `Installing ${opts.id}…`
     })
+    // Fresh op-progress stream for the shared modal (unless the caller owns it).
+    if (!internal?.reuseStream) {
+      this.opProgressMap.delete(opts.instanceId || 'default')
+    }
+    // Pick the first step by source so the modal never shows "Download"
+    // when the user actually asked for a git install.
+    const firstStep: UpdateStepId =
+      opts.source === 'git' || opts.source === 'manager' ? 'clone' : 'download'
     this.emitOpProgress({
       instanceId: opts.instanceId || 'default',
-      step: 'done',
-      status: cancelled ? 'cancelled' : 'failed',
-      message: e instanceof Error ? e.message : String(e)
+      step: firstStep,
+      status: 'running',
+      message: firstStep === 'clone' ? `Cloning ${opts.id}…` : `Downloading ${opts.id}…`,
+      packName: opts.id
     })
-    throw cancelled ? codedError('OP_CANCELLED', 'Install cancelled') : e
+    // Reuse the outer op's controller when this install is the middle of an
+    // update (reuseStream) — arming a fresh one would abort the outer signal.
+    const signal = internal?.signal || this.beginOpAbort(opts.instanceId)
+    try {
+      const rec = await this.installInner({ ...opts, signal })
+      // Must emit 'done' — the UI hangs on the spinner/banner until it arrives.
+      this.emitInstallProgress({
+        phase: 'done',
+        packName: rec.name || opts.id,
+        instanceId: opts.instanceId,
+        op: 'install',
+        message: `Installed ${rec.name || opts.id}`
+      })
+      this.emitOpProgress({
+        instanceId: opts.instanceId || 'default',
+        step: 'done',
+        status: 'done',
+        message: `Installed ${rec.name || opts.id}`
+      })
+      return rec
+    } catch (e) {
+      // Only treat as cancelled when the error itself is an AbortError —
+      // a timeout must not mask the real error.
+      const cancelled = isAbortError(e)
+      this.emitInstallProgress({
+        phase: 'error',
+        packName: opts.id,
+        instanceId: opts.instanceId,
+        op: 'install',
+        message: e instanceof Error ? e.message : String(e)
+      })
+      this.emitOpProgress({
+        instanceId: opts.instanceId || 'default',
+        step: 'done',
+        status: cancelled ? 'cancelled' : 'failed',
+        message: e instanceof Error ? e.message : String(e)
+      })
+      throw cancelled ? codedError('OP_CANCELLED', 'Install cancelled') : e
+    } finally {
+      if (!internal?.signal) this.endOpAbort(opts.instanceId)
+    }
   } finally {
-    if (!internal?.signal) this.endOpAbort(opts.instanceId)
+    releaseEnv()
   }
 }
 
@@ -185,22 +325,41 @@ export async function installInner(
   mkdirSync(root, { recursive: true })
 
   if (opts.source === 'git' || opts.source === 'manager') {
-    let url = (opts.url || '').trim()
-    if (!url && opts.source === 'manager') {
-      // Fallback: look up the pack in the Manager channel list.
+    let url = ''
+    if (opts.source === 'manager') {
+      // Manager installs resolve their repository ONLY from the trusted
+      // Manager channel/cache. A renderer-supplied `url` is just a hint and
+      // must match that metadata (never an arbitrary clone target).
+      let list: Awaited<ReturnType<NodePackHost['managerChannelList']>> = []
       try {
-        const list = await this.managerChannelList()
-        const hit = list.find(
-          (n) => n.id === opts.id || n.name === opts.id || n.displayName === opts.id
-        )
-        url = (hit?.repository || '').trim()
+        list = await this.managerChannelList()
       } catch {
-        /* managerChannelList is best-effort — fall through to error below */
+        list = []
       }
-    }
-    if (!url) {
-      if (opts.source === 'manager') throw new Error('Manager pack has no repository URL')
-      url = opts.id
+      const hit = list.find(
+        (n) => n.id === opts.id || n.name === opts.id || n.displayName === opts.id
+      )
+      const trustedUrl = (hit?.repository || '').trim()
+      if (!trustedUrl) {
+        throw new Error('Manager pack has no repository URL in the trusted Manager channel list')
+      }
+      const hitStatus = String(hit?.status || '').toLowerCase()
+      if (hitStatus === 'banned') {
+        throw new Error(`Node pack is banned on Manager channel: ${opts.id}`)
+      }
+      if (hitStatus === 'flagged') {
+        this.opLog?.(`Manager flagged ${opts.id} — installing anyway (warned)`, opts.instanceId)
+      }
+      const callerUrl = (opts.url || '').trim()
+      if (callerUrl && normalizeRepoUrl(callerUrl) !== normalizeRepoUrl(trustedUrl)) {
+        throw codedError(
+          'UNTRUSTED_REPOSITORY',
+          `Refusing untrusted URL for manager pack ${opts.id}: does not match Manager channel metadata`
+        )
+      }
+      url = trustedUrl
+    } else {
+      url = (opts.url || '').trim() || opts.id
     }
     const safeUrl = assertSafeGitUrl(applyGithubMirror(url))
     const destName = sanitizeInstallName(
@@ -233,6 +392,8 @@ export async function installInner(
     const safeBranch = assertSafeBranch(opts.branch || '')
     if (safeBranch) args.push('--branch', safeBranch)
     args.push(safeUrl, tmpDest)
+    let publishedDest: string | null = null
+    let publishedRec: NodePackRecord | null = null
     try {
       await execFileAsync(gitBin, args, {
         timeout: 120000,
@@ -287,15 +448,15 @@ export async function installInner(
       // arrived during tag fetch/checkout must not publish a ghost package.
       if (opts.signal?.aborted) {
         rmSync(tmpDest, { recursive: true, force: true })
-        const abortErr = new Error('aborted')
-        abortErr.name = 'AbortError'
-        throw abortErr
+        throw abortError()
       }
       if (existsSync(dest)) {
         rmSync(tmpDest, { recursive: true, force: true })
         throw new Error(`Destination already exists: ${destName}`)
       }
+      publishedDest = dest
       moveDirIntoPlace(tmpDest, dest)
+      if (opts.signal?.aborted) throw abortError()
       this.emitOpProgress({
         instanceId: opts.instanceId || 'default',
         step: 'clone',
@@ -314,6 +475,21 @@ export async function installInner(
         status: 'skipped',
         message: 'Used git clone'
       })
+      publishedRec = await this.afterInstall(
+        resolveNestedPackDir(dest),
+        opts.source,
+        opts.registryId ?? opts.id,
+        opts.instanceId,
+        {
+          pinnedVersion: pinnedApplied ? pinned : undefined,
+          installNote:
+            pinned && !pinnedApplied
+              ? `requested ${pinned} unavailable — installed the default branch`
+              : undefined,
+          signal: opts.signal
+        }
+      )
+      return publishedRec
     } catch (e) {
       // Clean ONLY the temp clone we created — never a pre-existing dest.
       try {
@@ -323,95 +499,91 @@ export async function installInner(
       } catch {
         /* cleanup is best-effort */
       }
+      // If we already published (and maybe registered) before a failure or
+      // cancellation in afterInstall, roll the new pack directory back.
+      cleanupPublishedInstall(publishedDest, publishedRec)
       // error is reported by the install() wrapper
       throw e
     }
-    return await this.afterInstall(
-      resolveNestedPackDir(dest),
-      opts.source,
-      opts.registryId ?? opts.id,
-      opts.instanceId,
-      {
-        pinnedVersion: pinnedApplied ? pinned : undefined,
-        installNote:
-          pinned && !pinnedApplied
-            ? `requested ${pinned} unavailable — installed the default branch`
-            : undefined,
-        signal: opts.signal
-      }
-    )
   }
 
   // ---- registry install: git clone preferred, zip fallback ----
 
-  // Known repository from search results (passed by the renderer).
-  let repoUrl = (opts.repository || '').trim()
-
+  // Renderer-supplied repository is only a hint — NEVER a clone target.
+  const callerRepository = (opts.repository || '').trim()
   // session is needed by both the /install API call and the zip download.
   const { session } = await import('electron')
 
-  // 0.2.5 WP9: a repository URL used to skip the status API entirely, so a
-  // banned pack could be git-cloned. Query status before any clone — only when
-  // a repo URL is already known (otherwise the install API below checks it).
-  if (repoUrl) {
-    try {
-      const { session: statusSession } = await import('electron')
-      const statusRes = await statusSession.defaultSession.fetch(
-        `${REGISTRY_API}/nodes/${encodeURIComponent(opts.id)}`,
-        { headers: { 'User-Agent': 'ComfyPilot/0.2' }, signal: withAbort(8000, opts.signal) }
-      )
-      if (statusRes.ok) {
-        const statusBody = (await statusRes.json()) as {
-          status?: string
-          node?: { status?: string }
-        }
-        const status = statusBody.status || statusBody.node?.status
-        if (status === 'banned') throw new Error('Node pack is banned on Registry')
-        if (status === 'flagged') {
-          this.opLog?.(`Registry flagged ${opts.id} — installing anyway (warned)`, opts.instanceId)
-        }
-      }
-    } catch (e) {
-      if (e instanceof Error && /banned/i.test(e.message)) throw e
-      /* status API unavailable — the install API still checks when called */
-    }
-  }
+  // 0.2.7: fail-closed Registry status verification before any transport.
+  const statusMeta = await fetchRegistryStatus.call(this, opts.id, {
+    signal: opts.signal,
+    instanceId: opts.instanceId
+  })
 
-  // If we don't have a repo URL yet, try the /install API for it.
+  // The /install API is the trusted lookup for repository/download URL.
   let downloadUrl: string | undefined
   // 0.1.17 (WP10): a version-specific `/install/<v>` response really is that
   // version; a constructed `archive/refs/heads/main.zip` fallback is not.
   let versionedArchive = false
-  if (!repoUrl || !(await gitAvailable())) {
-    const versionPart = opts.version ? `/${encodeURIComponent(opts.version)}` : ''
-    const apiUrl = `${REGISTRY_API}/nodes/${encodeURIComponent(opts.id)}/install${versionPart}`
+  let repoUrl = ''
+  const versionPart = opts.version ? `/${encodeURIComponent(opts.version)}` : ''
+  const apiUrl = `${REGISTRY_API}/nodes/${encodeURIComponent(opts.id)}/install${versionPart}`
+  let apiRes: { ok: boolean; status: number; json: () => Promise<unknown> }
+  try {
+    apiRes = await session.defaultSession.fetch(apiUrl, {
+      headers: { 'User-Agent': 'ComfyPilot/0.2' },
+      signal: withAbort(30000, opts.signal)
+    })
+  } catch (e) {
+    if (isAbortError(e) || opts.signal?.aborted) throw e
+    throw new Error(`Registry install failed: ${e instanceof Error ? e.message : String(e)}`)
+  }
+  if (apiRes.ok) {
+    let data: {
+      url?: unknown
+      downloadUrl?: unknown
+      status?: unknown
+      repository?: unknown
+    }
     try {
-      const res = await session.defaultSession.fetch(apiUrl, {
-        headers: { 'User-Agent': 'ComfyPilot/0.1' },
-        signal: withAbort(30000, opts.signal)
-      })
-      if (res.ok) {
-        const data = (await res.json()) as {
-          url?: string
-          downloadUrl?: string
-          status?: string
-          repository?: string
-        }
-        if (data.status === 'banned') throw new Error('Node pack is banned on Registry')
-        downloadUrl = data.url || data.downloadUrl
-        versionedArchive = Boolean(opts.version && downloadUrl)
-        if (!repoUrl) repoUrl = (data.repository || '').trim()
-      } else if (res.status !== 401 && res.status !== 403) {
-        throw new Error(`Registry install failed: HTTP ${res.status}`)
-      }
+      data = (await apiRes.json()) as typeof data
     } catch (e) {
-      if (!repoUrl && !downloadUrl) throw e
-      // We have a repo URL — the API is only needed for zip download.
+      if (isAbortError(e) || opts.signal?.aborted) throw e
+      throw new Error('Registry install failed: invalid JSON response')
+    }
+    if (!data || typeof data !== 'object') {
+      throw new Error('Registry install failed: malformed response')
+    }
+    const apiStatus = typeof data.status === 'string' ? data.status.trim().toLowerCase() : ''
+    if (apiStatus === 'banned') throw new Error('Node pack is banned on Registry')
+    if (apiStatus === 'flagged') {
+      this.opLog?.(`Registry flagged ${opts.id} — installing anyway (warned)`, opts.instanceId)
+    }
+    const urlValue = typeof data.url === 'string' ? data.url.trim() : ''
+    const dlValue = typeof data.downloadUrl === 'string' ? data.downloadUrl.trim() : ''
+    downloadUrl = urlValue || dlValue || undefined
+    versionedArchive = Boolean(opts.version && downloadUrl)
+    repoUrl = typeof data.repository === 'string' ? data.repository.trim() : ''
+  } else if (apiRes.status !== 401 && apiRes.status !== 403) {
+    throw new Error(`Registry install failed: HTTP ${apiRes.status}`)
+  }
+
+  // Trusted repository precedence: /install API → /nodes status metadata →
+  // download URL derivation → built-in local registry index. Never opts.repository.
+  if (!repoUrl) repoUrl = statusMeta.repository || ''
+  const resolvedRepo = await resolveRepoUrl(repoUrl, downloadUrl || '', opts.id)
+
+  // A caller-supplied repository is only tolerated when it exactly matches
+  // trusted Registry metadata; arbitrary URLs are rejected before any clone.
+  if (callerRepository) {
+    if (!resolvedRepo || normalizeRepoUrl(callerRepository) !== normalizeRepoUrl(resolvedRepo)) {
+      throw codedError(
+        'UNTRUSTED_REPOSITORY',
+        `Refusing untrusted repository for ${opts.id}: caller-supplied repository does not match Registry metadata`
+      )
     }
   }
 
-  // Resolve the full repo URL (handles archive / codeload / index lookup).
-  const resolvedRepo = await resolveRepoUrl(repoUrl, downloadUrl || '', opts.id)
   const hasGit = await gitAvailable()
 
   // GIT CLONE PREFERRED — only fall back to zip when git is unavailable.
@@ -564,24 +736,24 @@ export async function installInner(
     status: 'running',
     message: 'Unpacking…'
   })
+  let publishedDest: string | null = null
+  let publishedRec: NodePackRecord | null = null
   try {
     const { safeUnzip } = await import('../zipSafe')
     await safeUnzip(tmpZip, tmpDest)
     // A cancellation that landed during extraction must not publish the pack
     // and "succeed" when there is no requirements step to notice the abort.
-    if (opts.signal?.aborted) {
-      const abortErr = new Error('aborted')
-      abortErr.name = 'AbortError'
-      throw abortErr
-    }
+    if (opts.signal?.aborted) throw abortError()
     if (existsSync(dest)) {
       rmSync(tmpDest, { recursive: true, force: true })
       throw new Error(`Destination already exists: ${destName}`)
     }
+    publishedDest = dest
     moveDirIntoPlace(tmpDest, dest)
     // GitHub archive zips nest a single folder (e.g. ComfyUI-KJNodes-main/).
     // Flatten it so the pack lives directly at dest/, not dest/nested/.
     flattenSingleNestedDir(dest)
+    if (opts.signal?.aborted) throw abortError()
     this.emitOpProgress({
       instanceId: opts.instanceId || 'default',
       step: 'unpack',
@@ -602,6 +774,7 @@ export async function installInner(
     } catch {
       /* ignore */
     }
+    if (publishedDest) cleanupPublishedInstall(publishedDest, null)
     throw e
   }
   try {
@@ -609,28 +782,35 @@ export async function installInner(
   } catch {
     /* ignore */
   }
-  const packed = resolveNestedPackDir(dest)
-  const rec = await this.afterInstall(
-    packed,
-    'registry',
-    opts.registryId ?? opts.id,
-    opts.instanceId,
-    {
-      pinnedVersion: versionedArchive ? opts.version?.trim() || undefined : undefined,
-      installNote:
-        opts.version && !versionedArchive
-          ? `requested ${opts.version} unavailable — installed the default branch archive`
-          : undefined,
-      signal: opts.signal
-    }
-  )
-  this.emitOpProgress({
-    instanceId: opts.instanceId || 'default',
-    step: 'verify',
-    status: 'done',
-    message: 'Installed'
-  })
-  return rec
+  try {
+    if (opts.signal?.aborted) throw abortError()
+    const packed = resolveNestedPackDir(dest)
+    const rec = await this.afterInstall(
+      packed,
+      'registry',
+      opts.registryId ?? opts.id,
+      opts.instanceId,
+      {
+        pinnedVersion: versionedArchive ? opts.version?.trim() || undefined : undefined,
+        installNote:
+          opts.version && !versionedArchive
+            ? `requested ${opts.version} unavailable — installed the default branch archive`
+            : undefined,
+        signal: opts.signal
+      }
+    )
+    publishedRec = rec
+    this.emitOpProgress({
+      instanceId: opts.instanceId || 'default',
+      step: 'verify',
+      status: 'done',
+      message: 'Installed'
+    })
+    return rec
+  } catch (e) {
+    cleanupPublishedInstall(publishedDest, publishedRec)
+    throw e
+  }
 }
 
 export async function afterInstall(
@@ -641,6 +821,7 @@ export async function afterInstall(
   instanceId?: string,
   extra?: AfterInstallExtra
 ): Promise<NodePackRecord> {
+  if (extra?.signal?.aborted) throw abortError()
   const meta = readPackMeta(dir)
   const issues = collectIssues(dir, meta)
   // 0.1.17 (WP10): when the requested version could not be applied, say so as
@@ -692,94 +873,102 @@ export async function afterInstall(
         message: 'Dependencies skipped (allow_pip_install is off)'
       })
     } else {
-      // Must AWAIT: fire-and-forget meant "install done" while pip was still running,
-      // and the catch below never saw async failures (dead pip-failed path).
+      // Acquire the shared venv lock while pip/uv writes requirements so a
+      // concurrent depsAudit/repair/pip op cannot read a half-written env.
+      // install() already owns the lock; direct update path acquires it here.
+      const releasePipEnv = acquireNodeEnvLock(instanceId, 'node-install')
       try {
-        const vpy = resolveInstancePython(instanceId)
-        if (vpy) {
-          this.emitInstallProgress({
-            phase: 'pip',
-            packName: meta.name || dir,
-            instanceId: instanceId,
-            op: 'install',
-            message: 'Installing Python dependencies…'
-          })
-          this.emitOpProgress({
-            instanceId: instanceId || 'default',
-            step: 'requirements',
-            status: 'running',
-            message: 'Installing Python dependencies…'
-          })
-          // Stream pip/uv output into the progress modal line by line.
-          const { installRequirements } = await import('../env')
-          const { bootstrapService } = await import('../bootstrap')
-          const bootstrap = await bootstrapService.ensure({
-            kinds: ['uv'],
-            downloadIfMissing: false
-          })
-          const uvComp = bootstrap.components.find((c) => c.kind === 'uv' && c.installed)
-          // 0.1.17 (WP2-4): no invented fraction — pip output only advances
-          // the stage text; the step stays genuinely indeterminate.
-          await installRequirements(
-            vpy,
-            reqFile,
-            async (c, a, o) => {
-              // fall back to a buffered run if streaming is not wired
-              return execFileAsync(c, a, {
-                timeout: o?.timeout ?? 10 * 60 * 1000,
-                maxBuffer: 10 * 1024 * 1024,
-                windowsHide: true,
-                env: comfyChildEnv(loadSettings())
-              }).then((r) => r.stdout)
-            },
-            {
-              uvPath: uvComp?.path,
-              pipIndex: String(settings.pipIndex || '').trim(),
-              signal: extra?.signal,
-              onLine: (line) => {
-                this.opLog(line, instanceId || 'default')
-                const stage = pipStageFromLine(line)
-                if (stage) {
-                  this.setStepMessage('requirements', stage, instanceId || 'default')
+        // Must AWAIT: fire-and-forget meant "install done" while pip was still running,
+        // and the catch below never saw async failures (dead pip-failed path).
+        try {
+          const vpy = resolveInstancePython(instanceId)
+          if (vpy) {
+            this.emitInstallProgress({
+              phase: 'pip',
+              packName: meta.name || dir,
+              instanceId: instanceId,
+              op: 'install',
+              message: 'Installing Python dependencies…'
+            })
+            this.emitOpProgress({
+              instanceId: instanceId || 'default',
+              step: 'requirements',
+              status: 'running',
+              message: 'Installing Python dependencies…'
+            })
+            // Stream pip/uv output into the progress modal line by line.
+            const { installRequirements } = await import('../env')
+            const { bootstrapService } = await import('../bootstrap')
+            const bootstrap = await bootstrapService.ensure({
+              kinds: ['uv'],
+              downloadIfMissing: false
+            })
+            const uvComp = bootstrap.components.find((c) => c.kind === 'uv' && c.installed)
+            // 0.1.17 (WP2-4): no invented fraction — pip output only advances
+            // the stage text; the step stays genuinely indeterminate.
+            await installRequirements(
+              vpy,
+              reqFile,
+              async (c, a, o) => {
+                // fall back to a buffered run if streaming is not wired
+                return execFileAsync(c, a, {
+                  timeout: o?.timeout ?? 10 * 60 * 1000,
+                  maxBuffer: 10 * 1024 * 1024,
+                  windowsHide: true,
+                  env: comfyChildEnv(loadSettings())
+                }).then((r) => r.stdout)
+              },
+              {
+                uvPath: uvComp?.path,
+                pipIndex: String(settings.pipIndex || '').trim(),
+                signal: extra?.signal,
+                onLine: (line) => {
+                  this.opLog(line, instanceId || 'default')
+                  const stage = pipStageFromLine(line)
+                  if (stage) {
+                    this.setStepMessage('requirements', stage, instanceId || 'default')
+                  }
+                  this.emitInstallProgress({
+                    phase: 'pip',
+                    packName: meta.name || dir,
+                    instanceId: instanceId,
+                    op: 'install',
+                    message: line.slice(0, 120)
+                  })
                 }
-                this.emitInstallProgress({
-                  phase: 'pip',
-                  packName: meta.name || dir,
-                  instanceId: instanceId,
-                  op: 'install',
-                  message: line.slice(0, 120)
-                })
               }
-            }
-          )
+            )
+            this.emitOpProgress({
+              instanceId: instanceId || 'default',
+              step: 'requirements',
+              status: 'done',
+              message: 'Dependencies installed'
+            })
+          }
+        } catch (err) {
+          // Cancellation is NOT a pip failure: the abort must reach update()/
+          // install() so the whole op reports OP_CANCELLED instead of finishing
+          // "successfully" with a deps issue after the user pressed cancel.
+          if (isAbortError(err)) throw err
+          // Pip failure is NON-FATAL — the node is installed, just missing deps.
+          // Emit 'skipped' not 'failed' so the modal stays open until the
+          // overall install reaches its terminal state.
           this.emitOpProgress({
             instanceId: instanceId || 'default',
             step: 'requirements',
-            status: 'done',
-            message: 'Dependencies installed'
+            status: 'skipped',
+            message: `Deps failed: ${err instanceof Error ? err.message : String(err)}`
+          })
+          issues.push({
+            code: 'pip-failed',
+            severity: 'error',
+            message: `pip install of pack requirements failed: ${err instanceof Error ? err.message : String(err)}`,
+            suggestion: 'Install requirements.txt manually in the instance environment.',
+            fixable: false
           })
         }
-      } catch (err) {
-        // Cancellation is NOT a pip failure: the abort must reach update()/
-        // install() so the whole op reports OP_CANCELLED instead of finishing
-        // "successfully" with a deps issue after the user pressed cancel.
-        if (isAbortError(err)) throw err
-        // Pip failure is NON-FATAL — the node is installed, just missing deps.
-        // Emit 'skipped' not 'failed' so the modal stays open until the
-        // overall install reaches its terminal state.
-        this.emitOpProgress({
-          instanceId: instanceId || 'default',
-          step: 'requirements',
-          status: 'skipped',
-          message: `Deps failed: ${err instanceof Error ? err.message : String(err)}`
-        })
-        issues.push({
-          code: 'pip-failed',
-          severity: 'error',
-          message: `pip install of pack requirements failed: ${err instanceof Error ? err.message : String(err)}`,
-          suggestion: 'Install requirements.txt manually in the instance environment.',
-          fixable: false
-        })
+      } finally {
+        releasePipEnv()
       }
     }
   } else {
@@ -790,6 +979,8 @@ export async function afterInstall(
       message: 'No requirements.txt'
     })
   }
+  // Cancellation arriving during requirements work must not register the pack.
+  if (extra?.signal?.aborted) throw abortError()
   // Preserve user metadata (lock / tags / author / notes) across update and
   // install-over. afterInstall rebuilds the record from disk metadata, which
   // would otherwise reset those fields on every git pull / registry reinstall.
@@ -846,54 +1037,60 @@ export async function removePipDeps(
   const removed: string[] = []
   const vpy = resolveInstancePython(instanceId)
   if (!vpy || !names.length || signal?.aborted) return removed
-  // pip may be missing in uv-created venvs — seed it first (0.1.12 WP4).
-  // Previously every uninstall silently removed nothing on such venvs.
-  // A failed seed throws PIP_UNAVAILABLE so the caller reports honestly.
+  // Same shared venv lock as install/audit/pip ops.
+  const releaseEnv = acquireNodeEnvLock(instanceId, 'node-uninstall')
   try {
-    const { ensurePip, throwingExec } = await import('../env')
-    await ensurePip(vpy, (c, a, o) => throwingExec(c, a, o))
-  } catch (e) {
-    if (isAbortError(e)) throw e
-    throw codedError(
-      'PIP_UNAVAILABLE',
-      `pip is not available in ${vpy} — dependencies were NOT removed (use Doctor "Fix pip" first)`
-    )
-  }
-  // Remove in modest batches so a giant requirements list cannot blow argv.
-  const BATCH = 20
-  for (let i = 0; i < names.length; i += BATCH) {
-    const batch = names.slice(i, i + BATCH)
+    // pip may be missing in uv-created venvs — seed it first (0.1.12 WP4).
+    // Previously every uninstall silently removed nothing on such venvs.
+    // A failed seed throws PIP_UNAVAILABLE so the caller reports honestly.
     try {
-      await execFileAsync(vpy, ['-m', 'pip', 'uninstall', '-y', ...batch], {
-        timeout: 5 * 60 * 1000,
-        maxBuffer: 10 * 1024 * 1024,
-        windowsHide: true,
-        env: comfyChildEnv(loadSettings()),
-        signal
-      })
-      removed.push(...batch)
+      const { ensurePip, throwingExec } = await import('../env')
+      await ensurePip(vpy, (c, a, o) => throwingExec(c, a, o))
     } catch (e) {
-      // Cancellation must propagate, never be swallowed as "not installed".
       if (isAbortError(e)) throw e
-      // Some names may not be installed — keep going and report what worked.
-      for (const n of batch) {
-        try {
-          await execFileAsync(vpy, ['-m', 'pip', 'uninstall', '-y', n], {
-            timeout: 60000,
-            maxBuffer: 2 * 1024 * 1024,
-            windowsHide: true,
-            env: comfyChildEnv(loadSettings()),
-            signal
-          })
-          removed.push(n)
-        } catch (e2) {
-          if (isAbortError(e2)) throw e2
-          /* not installed / already gone */
+      throw codedError(
+        'PIP_UNAVAILABLE',
+        `pip is not available in ${vpy} — dependencies were NOT removed (use Doctor "Fix pip" first)`
+      )
+    }
+    // Remove in modest batches so a giant requirements list cannot blow argv.
+    const BATCH = 20
+    for (let i = 0; i < names.length; i += BATCH) {
+      const batch = names.slice(i, i + BATCH)
+      try {
+        await execFileAsync(vpy, ['-m', 'pip', 'uninstall', '-y', ...batch], {
+          timeout: 5 * 60 * 1000,
+          maxBuffer: 10 * 1024 * 1024,
+          windowsHide: true,
+          env: comfyChildEnv(loadSettings()),
+          signal
+        })
+        removed.push(...batch)
+      } catch (e) {
+        // Cancellation must propagate, never be swallowed as "not installed".
+        if (isAbortError(e)) throw e
+        // Some names may not be installed — keep going and report what worked.
+        for (const n of batch) {
+          try {
+            await execFileAsync(vpy, ['-m', 'pip', 'uninstall', '-y', n], {
+              timeout: 60000,
+              maxBuffer: 2 * 1024 * 1024,
+              windowsHide: true,
+              env: comfyChildEnv(loadSettings()),
+              signal
+            })
+            removed.push(n)
+          } catch (e2) {
+            if (isAbortError(e2)) throw e2
+            /* not installed / already gone */
+          }
         }
       }
     }
+    return removed
+  } finally {
+    releaseEnv()
   }
-  return removed
 }
 
 export async function uninstall(
@@ -916,6 +1113,9 @@ export async function uninstall(
       'A dependency install is running for this instance — wait for it to finish'
     )
   }
+  // Own the shared venv lock for uninstall/pip cleanup. Any env op already
+  // holding it surfaces ENV_BUSY instead of racing.
+  const releaseEnv = acquireNodeEnvLock(instanceId, 'node-uninstall')
   // Own the busy slot (and an abort controller) for the whole uninstall —
   // pip cleanup can take minutes and must block concurrent ops.
   const uninstallSignal = this.beginOpAbort(instanceId)
@@ -944,29 +1144,9 @@ export async function uninstall(
       } catch {
         /* best-effort */
       }
-      const targets = this.resolveRemovalTargets(pack.path, instanceId)
-      const customRoot = detectCustomNodesRoot(instanceId)
-      for (const target of targets) {
-        // 0.2.0: quarantine INSIDE .disabled (ComfyUI skips it), never
-        // `<name>.trash-*` next to custom_nodes — ComfyUI loads hidden
-        // directories and reported IMPORT FAILED on every boot.
-        const trashDir = customRoot
-          ? join(customRoot, '.disabled')
-          : join(dirname(target), '.disabled')
-        const trash = join(trashDir, `${basename(target)}.trash-${Date.now()}`)
-        try {
-          mkdirSync(trashDir, { recursive: true })
-          renameSync(target, trash)
-          rmSync(trash, { recursive: true, force: true })
-        } catch {
-          try {
-            rmSync(target, { recursive: true, force: true })
-          } catch {
-            /* the quarantined copy (if any) stays inside .disabled */
-          }
-        }
-      }
       // Optional pip cleanup — offered by the UI after listing the residual deps.
+      // Run it BEFORE removing the pack directory: an abort/error during pip
+      // cleanup then leaves the installed pack (dir + DB record) consistent.
       if (opts?.removePipDeps) {
         const deps = pack.pipRequirements?.length ? pack.pipRequirements : []
         if (deps.length) {
@@ -999,6 +1179,41 @@ export async function uninstall(
                 : 'No matching pip packages were installed'
           })
         }
+      }
+      const targets = this.resolveRemovalTargets(pack.path, instanceId)
+      const customRoot = detectCustomNodesRoot(instanceId)
+      const failures: string[] = []
+      for (const target of targets) {
+        // 0.2.0: quarantine INSIDE .disabled (ComfyUI skips it), never
+        // `<name>.trash-*` next to custom_nodes — ComfyUI loads hidden
+        // directories and reported IMPORT FAILED on every boot.
+        const trashDir = customRoot
+          ? join(customRoot, '.disabled')
+          : join(dirname(target), '.disabled')
+        const trash = join(trashDir, `${basename(target)}.trash-${Date.now()}`)
+        try {
+          mkdirSync(trashDir, { recursive: true })
+          renameSync(target, trash)
+          try {
+            rmSync(trash, { recursive: true, force: true })
+          } catch {
+            /* quarantined copy stays inside .disabled for recovery */
+          }
+        } catch {
+          try {
+            rmSync(target, { recursive: true, force: true })
+          } catch (rmErr) {
+            failures.push(`${target}: ${rmErr instanceof Error ? rmErr.message : String(rmErr)}`)
+          }
+        }
+      }
+      if (failures.length) {
+        // Never delete the DB record / report success while the pack dir is
+        // still live on disk (uninstall could not complete).
+        throw codedError(
+          'UNINSTALL_FAILED',
+          `Failed to remove node pack directory (${failures.join('; ')})`
+        )
       }
       deleteNodePack(pack.id)
       this.emitInstallProgress({
@@ -1033,6 +1248,7 @@ export async function uninstall(
     }
   } finally {
     this.endOpAbort(instanceId)
+    releaseEnv()
   }
 }
 

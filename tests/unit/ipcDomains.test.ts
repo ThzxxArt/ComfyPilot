@@ -738,6 +738,110 @@ describe('IPC domains', () => {
     expect((await call(x.discover, join(h.root, 'bad\0path'))).ok).toBe(true)
   })
 
+  it('instances: patch validates against the stored path and rejects path spoofing', async () => {
+    const { createInstanceHandlers } = await import('../../src/main/ipc/domains/instances')
+    const x = createInstanceHandlers(ctx)
+    const storedRoot = services.instance.path
+    const spoofRoot = join(h.root, 'spoof-root')
+    mkdirSync(spoofRoot, { recursive: true })
+    // Request-supplied path (A → B) must never become the validation root.
+    const spoof = await call(x.patch, 'i1', {
+      path: spoofRoot,
+      launchProfile: { outputDirectory: join(spoofRoot, 'out') }
+    } as never)
+    expect(spoof.ok).toBe(false)
+    expect(spoof.error).toMatch(/cannot modify path/i)
+    const outside = await call(x.patch, 'i1', {
+      launchProfile: { outputDirectory: join(spoofRoot, 'out') }
+    } as never)
+    expect(outside.ok).toBe(false)
+    expect(outside.error).toMatch(/outside the instance/i)
+    const badArgs = await call(x.patch, 'i1', {
+      extraArgs: ['--output-directory', join(spoofRoot, 'out')]
+    } as never)
+    expect(badArgs.ok).toBe(false)
+    // Protected interpreter/venv fields cannot be patched either.
+    expect((await call(x.patch, 'i1', { pythonPath: 'python' } as never)).ok).toBe(false)
+    expect((await call(x.patch, 'i1', { venvPath: join(storedRoot, '.venv') } as never)).ok).toBe(
+      false
+    )
+    // Legitimate profiles relative to / inside the stored instance still work.
+    expect(
+      (
+        await call(x.patch, 'i1', {
+          launchProfile: { outputDirectory: join(storedRoot, 'out') },
+          extraArgs: ['--output-directory', 'out']
+        } as never)
+      ).ok
+    ).toBe(true)
+  })
+
+  it('env.probe: rejects unapproved venvPath interpreters and keeps instance venvs working', async () => {
+    const { createInstanceHandlers } = await import('../../src/main/ipc/domains/instances')
+    const x = createInstanceHandlers(ctx)
+    const comfy = services.instance.path
+    const ownVenv = join(comfy, '.venv')
+    mkdirSync(join(ownVenv, 'bin'), { recursive: true })
+    writeFileSync(join(ownVenv, 'bin', 'python'), 'x')
+    expect((await call(x.probe, { pythonPath: 'python', venvPath: ownVenv } as never)).ok).toBe(
+      true
+    )
+    expect((await call(x.probe, { pythonPath: '' } as never)).ok).toBe(true)
+    // Unapproved venv outside any instance is rejected before execution.
+    const evilVenv = join(h.root, 'evil-venv')
+    mkdirSync(join(evilVenv, 'bin'), { recursive: true })
+    writeFileSync(join(evilVenv, 'bin', 'python'), 'x')
+    const evil = await call(x.probe, { pythonPath: 'python', venvPath: evilVenv } as never)
+    expect(evil.ok).toBe(false)
+    expect(evil.error).toMatch(/inside the instance|picker/i)
+    // Inside an instance but not a venv-shaped interpreter location is rejected.
+    const nonVenv = join(comfy, 'arbitrary-tool')
+    mkdirSync(join(nonVenv, 'bin'), { recursive: true })
+    writeFileSync(join(nonVenv, 'bin', 'python'), 'x')
+    const nonVenvRes = await call(x.probe, {
+      pythonPath: 'python',
+      venvPath: nonVenv
+    } as never)
+    expect(nonVenvRes.ok).toBe(false)
+    expect(nonVenvRes.error).toMatch(/picker/i)
+    // Shape/control checks and pythonPath approval still apply.
+    expect(
+      (await call(x.probe, { pythonPath: 'python', venvPath: `${ownVenv}/../x` } as never)).ok
+    ).toBe(false)
+    expect(
+      (await call(x.probe, { pythonPath: 'python', venvPath: `${ownVenv}\0` } as never)).ok
+    ).toBe(false)
+    expect(
+      (await call(x.probe, { pythonPath: '/etc/python', venvPath: ownVenv } as never)).ok
+    ).toBe(false)
+    // A venv stored on the instance is its own approved venv.
+    const storedVenv = join(h.root, 'my-custom-env')
+    mkdirSync(join(storedVenv, 'bin'), { recursive: true })
+    writeFileSync(join(storedVenv, 'bin', 'python'), 'x')
+    const prevVenv = services.instance.venvPath
+    services.instance.venvPath = storedVenv
+    try {
+      expect(
+        (await call(x.probe, { pythonPath: 'python', venvPath: storedVenv } as never)).ok
+      ).toBe(true)
+    } finally {
+      services.instance.venvPath = prevVenv
+    }
+    // A picker-granted venv path (capabilities) is also accepted.
+    const pickedVenv = join(h.root, 'picked-env')
+    mkdirSync(join(pickedVenv, 'bin'), { recursive: true })
+    writeFileSync(join(pickedVenv, 'bin', 'python'), 'x')
+    const { pathCapabilities } = await import('../../src/main/services/pathCapability')
+    const caps = pathCapabilities.issueAll(pickedVenv, 'picker')
+    try {
+      expect(
+        (await call(x.probe, { pythonPath: 'python', venvPath: pickedVenv } as never)).ok
+      ).toBe(true)
+    } finally {
+      for (const c of caps) pathCapabilities.revoke(c.id)
+    }
+  })
+
   it('instances: secondary lifecycle/update/env handlers are reachable', async () => {
     const { createInstanceHandlers } = await import('../../src/main/ipc/domains/instances')
     const x = createInstanceHandlers(ctx)
@@ -845,6 +949,36 @@ describe('IPC domains', () => {
     expect((await call(x.logsDir)).ok).toBe(true)
     expect((await call(x.applyProxy)).ok).toBe(true)
     expect((await call(x.testProxy)).ok).toBe(true)
+  })
+
+  it('settings: import/set gate aria2Path approval and proxy password controls', async () => {
+    const { createSettingsHandlers } = await import('../../src/main/ipc/domains/settings')
+    const x = createSettingsHandlers()
+    const exe = join(h.root, 'evil-aria2.exe')
+    writeFileSync(exe, 'MZ')
+    const rejected = await call(x.importConfig, { settings: { aria2Path: exe } })
+    expect(rejected.ok).toBe(false)
+    expect(rejected.error).toMatch(/picker/i)
+    expect((await call(x.set, { aria2Path: exe } as never)).ok).toBe(false)
+    // Importing a reset/empty aria2Path stays allowed.
+    expect((await call(x.importConfig, { settings: { aria2Path: '' } })).ok).toBe(true)
+    // A picker-approved executable is accepted on import.
+    const { pathCapabilities } = await import('../../src/main/services/pathCapability')
+    const caps = pathCapabilities.issueAll(exe, 'picker')
+    try {
+      expect((await call(x.importConfig, { settings: { aria2Path: exe } })).ok).toBe(true)
+    } finally {
+      for (const c of caps) pathCapabilities.revoke(c.id)
+    }
+    // Newlines/control chars in proxy passwords are rejected everywhere.
+    for (const pw of ['a\nb', 'a\rb', 'a\0b', 'a\tb']) {
+      const setProxy = await call(x.set, {
+        proxy: { enabled: true, host: '127.0.0.1', port: 7890, password: pw }
+      } as never)
+      expect(setProxy.ok).toBe(false)
+      expect((await call(x.setProxyPassword, pw)).ok).toBe(false)
+    }
+    expect((await call(x.setProxyPassword, 'ok-pass')).ok).toBe(true)
   })
 
   it('shell: url/path gates, pickers, clipboard, embed', async () => {

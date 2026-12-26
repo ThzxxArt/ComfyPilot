@@ -552,7 +552,7 @@ describe('p1p2 services', () => {
 
       // /prompt was posted to the instance URL (0.0.0.0 → 127.0.0.1)
       const promptCall = calls.find((c) => c.url.includes('/prompt'))!
-      expect(promptCall.url).toContain('http://127.0.0.1:8188/prompt')
+      expect(promptCall.url).toContain('http://127.0.0.1:8188/api/prompt')
       expect(promptCall.method).toBe('POST')
       expect((promptCall.body as { client_id: string }).client_id).toBe('comfy-pilot')
       // 0.1.10: workflow_metadata carries batch attribution into every event.
@@ -1458,7 +1458,7 @@ describe('p1p2 services', () => {
       expect(st.error).toBeUndefined()
       const statsCall = calls.find((c) => c.url.includes('/system_stats'))!
       // trailing slash stripped
-      expect(statsCall.url).toBe('http://10.0.0.2:8188/system_stats')
+      expect(statsCall.url).toBe('http://10.0.0.2:8188/api/system_stats')
       expect(statsCall.headers.Authorization).toBe('Bearer secret-token')
     })
 

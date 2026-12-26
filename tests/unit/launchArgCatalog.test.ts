@@ -17,6 +17,7 @@ describe('launchArgCatalog (0.2.0)', () => {
     expect(flags).toContain('--listen')
     expect(flags).toContain('--output-directory')
     expect(flags).toContain('--enable-agent')
+    expect(flags).toContain('--max-concurrent-workflows')
     expect(flags).toEqual([...flags].sort())
   })
 

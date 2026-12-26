@@ -130,4 +130,46 @@ describe('attentionOverview (0.2.6)', () => {
     expect(argv.sageActive).toBe(true)
     expect(argv.xformersDisabled).toBe(true)
   })
+
+  it('reports Comfy Kitchen state and --use-ck-attention as the active backend', () => {
+    const installed = attentionOverview(
+      probe({
+        packages: [
+          { name: 'comfy-kitchen', version: '0.2.45' },
+          { name: 'comfy_kitchen', version: '0.2.45' }
+        ]
+      }),
+      { attention: 'ck' },
+      'win32'
+    )
+    expect(installed.comfyKitchen).toEqual({
+      id: 'comfy-kitchen',
+      status: 'installed',
+      version: '0.2.45',
+      canInstall: false
+    })
+    expect(installed.ckActive).toBe(true)
+
+    const missing = attentionOverview(probe(), undefined, 'linux', ['--use-ck-attention'])
+    expect(missing.comfyKitchen.status).toBe('not-installed')
+    expect(missing.comfyKitchen.canInstall).toBe(false)
+    expect(missing.ckActive).toBe(true)
+
+    const unknown = attentionOverview(null, undefined, 'win32')
+    expect(unknown.comfyKitchen.status).toBe('unknown')
+    expect(unknown.ckActive).toBe(false)
+
+    const weird = attentionOverview(
+      probe({
+        packages: [
+          { name: '', version: '1' },
+          { name: 'xformers', version: '' }
+        ]
+      }),
+      undefined,
+      'linux'
+    )
+    expect(weird.xformers).toMatchObject({ status: 'installed', version: undefined })
+    expect(weird.comfyKitchen.status).toBe('not-installed')
+  })
 })

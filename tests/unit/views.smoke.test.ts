@@ -515,7 +515,7 @@ describe('renderer view smoke', () => {
             ok: true,
             info: {
               installed: true,
-              version: '4.4.2',
+              version: '4.7',
               source: 'pip',
               configExists: false,
               warnings: []
@@ -534,14 +534,14 @@ describe('renderer view smoke', () => {
       invoked.length = 0
       const install = wrapper
         .findAll('button')
-        .find((b) => (b.text() || '').includes('安装 Manager 4.4.2'))
+        .find((b) => (b.text() || '').includes('安装 Manager 4.7'))
       expect(install).toBeTruthy()
       await install!.trigger('click')
       await new Promise((r) => setTimeout(r, 20))
       // Nothing installed before the confirmation.
       expect(invoked).not.toContain('instance.installManager')
       const confirm = Array.from(document.querySelectorAll('.n-dialog button')).find((b) =>
-        (b.textContent || '').includes('安装 Manager 4.4.2')
+        (b.textContent || '').includes('安装 Manager 4.7')
       ) as HTMLButtonElement | undefined
       expect(confirm).toBeTruthy()
       confirm!.click()

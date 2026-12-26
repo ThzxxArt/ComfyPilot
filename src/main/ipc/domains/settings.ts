@@ -10,7 +10,7 @@ import {
 } from '../../services/db'
 import { secretStorageBackend } from '../../services/secretStorage'
 import { syncProxyFromSettings, testProxy } from '../../services/proxy'
-import { assertSafeSettingsPatch } from '../../services/security'
+import { assertSafeSettingsPatch, hasControlCharacters } from '../../services/security'
 import {
   assertApprovedExecutable,
   assertModelScanRootsPatch,
@@ -26,7 +26,7 @@ export function createSettingsHandlers() {
 
     get: wrap(() => settingsView(loadSettings())),
     setProxyPassword: wrap((password: string) => {
-      if (typeof password !== 'string' || /[\r\n\0]/.test(password)) {
+      if (typeof password !== 'string' || hasControlCharacters(password)) {
         throw new Error('Invalid proxy password')
       }
       setProxyPassword(password)
@@ -67,6 +67,10 @@ export function createSettingsHandlers() {
       const { patch } = stripImportedSettingsSecrets(incoming)
       assertSafeSettingsPatch(patch)
       assertModelScanRootsPatch(patch.modelScanRoots)
+      // 0.2.7 WP2: a config file must not smuggle in an unapproved executable.
+      if (patch.aria2Path) {
+        assertApprovedExecutable(String(patch.aria2Path), 'aria2Path')
+      }
       const before = loadSettings() as unknown as Record<string, unknown>
       const next = saveSettings(patch as Partial<AppSettings>)
       // 0.1.18 (regression): an import persisted the proxy/locale/autostart but

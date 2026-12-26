@@ -520,11 +520,15 @@ const svc = comfyUpdaterService as unknown as {
   requireInstance: (id: string) => unknown
   run: (cmd: string, args: string[], opts?: { cwd?: string; timeout?: number }) => Promise<string>
   writeJournal: (journal: unknown) => void
-  clearJournal: (comfyDir: string) => void
+  clearJournal: (comfyDir: string, instanceId?: string) => void
 }
 
 const COMFY = 'C:/fake/ComfyUI'
 const VENV = 'C:/fake/.venv'
+const ENV_MARKER = join(dirname(COMFY), '.comfypilot-env.ComfyUI.json')
+const PINS_FILE = join(dirname(COMFY), '.comfypilot-archive-pins.ComfyUI.json')
+const JOURNAL_FILE = join(dirname(COMFY), '.cp-update-journal.ComfyUI.json')
+const LEGACY_JOURNAL_FILE = join(dirname(COMFY), '.cp-update-journal.json')
 
 /** Normalize a path to the mock fs key form (forward slashes, cwd-stripped). */
 function key(p: string): string {
@@ -811,6 +815,15 @@ describe('stable update channel (0.2.5 WP5)', () => {
 async function runUpdate(opts?: ComfyUpdateOptions): Promise<UpdateProgress> {
   const finished = waitFinished()
   await comfyUpdaterService.start('inst-1', opts)
+  return await finished
+}
+
+async function runUpdateFor(
+  instanceId: string,
+  opts?: ComfyUpdateOptions
+): Promise<UpdateProgress> {
+  const finished = waitFinished()
+  await comfyUpdaterService.start(instanceId, opts)
   return await finished
 }
 
@@ -2003,12 +2016,9 @@ describe('fetchAndOverlayZip', () => {
 // stampInstallMeta side effects
 // =====================================================================
 describe('stampInstallMeta via a successful zip update', () => {
-  it('writes comfySource=zip and clears comfyCommit', async () => {
+  it('writes comfySource=zip, clears comfyCommit and preserves existing fields', async () => {
     seedZipInstall({ withVenv: true, withReq: false })
-    h.writeFile(
-      join(dirname(COMFY), '.comfypilot-env.json'),
-      JSON.stringify({ comfyCommit: 'old', other: 1 })
-    )
+    h.writeFile(ENV_MARKER, JSON.stringify({ comfyCommit: 'old', other: 1, torchChannel: 'cu126' }))
     h.state.sessionFetch = async () => ({
       ok: true,
       status: 200,
@@ -2020,9 +2030,11 @@ describe('stampInstallMeta via a successful zip update', () => {
     }
     const p = await runUpdate({ updateDeps: false })
     expect(p.status).toBe('done')
-    const stamp = JSON.parse(fget(join(dirname(COMFY), '.comfypilot-env.json')) || '{}')
+    const stamp = JSON.parse(fget(ENV_MARKER) || '{}')
     expect(stamp.comfySource).toBe('zip')
+    expect(stamp.comfyCommit).toBeUndefined()
     expect(stamp.other).toBe(1)
+    expect(stamp.torchChannel).toBe('cu126')
     expect(typeof stamp.comfyFetchedAt).toBe('number')
   })
 
@@ -2036,7 +2048,7 @@ describe('stampInstallMeta via a successful zip update', () => {
     }
     const p = await runUpdate({ updateDeps: false })
     expect(p.status).toBe('done')
-    const stamp = JSON.parse(fget(join(dirname(COMFY), '.comfypilot-env.json')) || '{}')
+    const stamp = JSON.parse(fget(ENV_MARKER) || '{}')
     expect(stamp.comfySource).toBe('git')
     expect(stamp.comfyCommit).toBe('newsha99')
   })
@@ -2271,11 +2283,11 @@ describe('edge branches', () => {
 
   it('stampInstallMeta survives a corrupt existing stamp', async () => {
     seedGitInstall({ withVenv: true, withReq: false })
-    h.writeFile(join(dirname(COMFY), '.comfypilot-env.json'), '{not json')
+    h.writeFile(ENV_MARKER, '{not json')
     routeExec([{ match: '', result: () => ({ stdout: 'sha\n' }) }])
     const p = await runUpdate({ updateDeps: false })
     expect(p.status).toBe('done')
-    const stamp = JSON.parse(fget(join(dirname(COMFY), '.comfypilot-env.json')) || '{}')
+    const stamp = JSON.parse(fget(ENV_MARKER) || '{}')
     expect(stamp.comfySource).toBe('git')
   })
 
@@ -2711,7 +2723,7 @@ describe('update journal lifecycle (review fix)', () => {
       startedAt: 1
     }
     svc.writeJournal(journal)
-    expect(fhas('C:/fake/.cp-update-journal.json')).toBe(true)
+    expect(fhas(JOURNAL_FILE)).toBe(true)
     expect(comfyUpdaterService.readJournal('inst-1')?.backupPath).toBe('C:/fake/.cp-backups/1')
 
     svc.clearJournal(COMFY)
@@ -2753,7 +2765,7 @@ describe('update journal lifecycle (review fix)', () => {
     })
     h.state.execSyncOut = 'new-sha\n'
     expect(comfyUpdaterService.readJournal('inst-1')?.backupPath).toBe(backup)
-    expect(fhas('C:/fake/.cp-update-journal.json')).toBe(true)
+    expect(fhas(JOURNAL_FILE)).toBe(true)
   })
 })
 
@@ -2830,7 +2842,7 @@ describe('updater edge branches', () => {
   })
 
   it('clears only a TOFU pin that was newly written and still matches', () => {
-    const pinsFile = 'C:/fake/.comfypilot-archive-pins.json'
+    const pinsFile = PINS_FILE
     admin.pendingArchivePin = null
     svc.clearUnverifiedArchivePin(COMFY)
 
@@ -3372,5 +3384,617 @@ describe('updater rollback failure branches', () => {
     expect(ok).toBe(true)
     expect(h.state.stopCalls).toContain('inst-1')
     expect(fget(join(COMFY, 'main.py'))).toBe('old')
+  })
+})
+
+// =====================================================================
+// 0.2.7 WP2: per-instance metadata isolation and update safety
+// =====================================================================
+describe('0.2.7 WP2: per-instance metadata isolation', () => {
+  it('isolates journals, pins and provenance for sibling installs sharing a parent', async () => {
+    const COMFY_B = 'C:/fake/ComfyUI-B'
+    h.state.instances.push({
+      ...h.state.instances[0],
+      id: 'inst-2',
+      name: 'Two',
+      path: COMFY_B,
+      venvPath: VENV
+    })
+    seedZipInstall({ withVenv: true, withReq: false })
+    h.mkdirPath(COMFY_B)
+    h.writeFile(join(COMFY_B, 'main.py'), 'print(2)')
+    h.writeFile(join(COMFY, 'pyproject.toml'), '[project]\nversion = "0.46.0"\n')
+    h.writeFile(join(COMFY_B, 'pyproject.toml'), '[project]\nversion = "0.50.0"\n')
+
+    const backup1 = 'C:/fake/.cp-backups/j1'
+    const backup2 = 'C:/fake/.cp-backups/j2'
+    h.mkdirPath(backup1)
+    h.mkdirPath(backup2)
+    svc.writeJournal({
+      instanceId: 'inst-1',
+      comfyDir: COMFY,
+      backupPath: backup1,
+      backupKind: 'files',
+      startedAt: 1
+    })
+    svc.writeJournal({
+      instanceId: 'inst-2',
+      comfyDir: COMFY_B,
+      backupPath: backup2,
+      backupKind: 'files',
+      startedAt: 2
+    })
+    const JOURNAL_B = join(dirname(COMFY_B), '.cp-update-journal.ComfyUI-B.json')
+    expect(fhas(JOURNAL_FILE)).toBe(true)
+    expect(fhas(JOURNAL_B)).toBe(true)
+    expect(comfyUpdaterService.readJournal('inst-1')?.backupPath).toBe(backup1)
+    expect(comfyUpdaterService.readJournal('inst-2')?.backupPath).toBe(backup2)
+    svc.clearJournal(COMFY, 'inst-1')
+    expect(comfyUpdaterService.readJournal('inst-1')).toBeNull()
+    expect(comfyUpdaterService.readJournal('inst-2')?.backupPath).toBe(backup2)
+    // Legacy shared journal is honored only when it matches the instance+dir.
+    svc.clearJournal(COMFY_B, 'inst-2')
+    h.writeFile(
+      LEGACY_JOURNAL_FILE,
+      JSON.stringify({
+        instanceId: 'inst-1',
+        comfyDir: COMFY,
+        backupPath: backup1,
+        backupKind: 'files',
+        startedAt: 3
+      })
+    )
+    expect(comfyUpdaterService.readJournal('inst-1')?.backupPath).toBe(backup1)
+    expect(comfyUpdaterService.readJournal('inst-2')).toBeNull()
+
+    // Provenance markers are per-instance: updating A then B cannot clobber A.
+    h.state.sessionFetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => '4' },
+      arrayBuffer: async () => new TextEncoder().encode('z').buffer
+    })
+    h.state.unzipImpl = (_zip, dest) => {
+      h.writeFile(join(dest, 'main.py'), 'ok')
+    }
+    const p1 = await runUpdate({ updateDeps: false })
+    expect(p1.status).toBe('done')
+    const p2 = await runUpdateFor('inst-2', { updateDeps: false })
+    expect(p2.status).toBe('done')
+    const markerB = join(dirname(COMFY_B), '.comfypilot-env.ComfyUI-B.json')
+    const stamp1 = JSON.parse(fget(ENV_MARKER) || '{}')
+    const stamp2 = JSON.parse(fget(markerB) || '{}')
+    expect(stamp1.comfyVersion).toBe('0.46.0')
+    expect(stamp2.comfyVersion).toBe('0.50.0')
+    expect(probeComfyVersion(COMFY)).toBe('0.46.0')
+    expect(probeComfyVersion(COMFY_B)).toBe('0.50.0')
+    expect(fhas(join(dirname(COMFY), '.comfypilot-env.json'))).toBe(false)
+
+    // TOFU pins are per-instance as well; legacy pins are still read safely.
+    await svc.fetchAndOverlayZip(COMFY, 'v0.46.0')
+    await svc.fetchAndOverlayZip(COMFY_B, 'v0.50.0')
+    const pinB = join(dirname(COMFY_B), '.comfypilot-archive-pins.ComfyUI-B.json')
+    const pins1 = JSON.parse(fget(PINS_FILE) || '{}')
+    const pins2 = JSON.parse(fget(pinB) || '{}')
+    expect(pins1['v0.46.0']).toBeTruthy()
+    expect(pins1['v0.50.0']).toBeUndefined()
+    expect(pins2['v0.50.0']).toBeTruthy()
+    expect(pins2['v0.46.0']).toBeUndefined()
+    h.writeFile(
+      join(dirname(COMFY), '.comfypilot-archive-pins.json'),
+      JSON.stringify({ 'v0.99.0': 'deadbeefdeadbeef' })
+    )
+    await expect(svc.fetchAndOverlayZip(COMFY, 'v0.99.0')).rejects.toThrow(
+      /changed since its first/i
+    )
+  })
+
+  it('clears only a matching legacy journal and leaves a sibling journal intact', () => {
+    const COMFY_B = 'C:/fake/ComfyUI-B'
+    h.writeFile(
+      LEGACY_JOURNAL_FILE,
+      JSON.stringify({
+        instanceId: 'inst-1',
+        comfyDir: COMFY,
+        backupPath: 'C:/fake/.cp-backups/legacy',
+        backupKind: 'files',
+        startedAt: 1
+      })
+    )
+    h.state.instances.push({ ...h.state.instances[0], id: 'inst-2', path: COMFY_B })
+    svc.clearJournal(COMFY, 'inst-2')
+    expect(fhas(LEGACY_JOURNAL_FILE)).toBe(true)
+    svc.clearJournal(COMFY, 'inst-1')
+    expect(fhas(LEGACY_JOURNAL_FILE)).toBe(false)
+  })
+})
+
+describe('0.2.7 WP2: stable→nightly git branch handling', () => {
+  function mockGithubApi(tag = 'v0.46.0'): void {
+    h.state.sessionFetch = async (url: string) => {
+      if (url.includes('/releases/latest')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ tag_name: tag, prerelease: false })
+        }
+      }
+      if (url.includes('/commits/master')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sha: 'abc1234567890000',
+            commit: { committer: { date: '2026-11-20T00:00:00Z' } }
+          })
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({}) }
+    }
+  }
+
+  it('stable update then nightly check and update reattaches the tracking branch', async () => {
+    h.state.instances[0].updateChannel = 'stable'
+    seedGitInstall({ withVenv: true, withReq: false })
+    mockGithubApi('v0.46.0')
+    let detached = false
+    let pulls = 0
+    const checkouts: string[] = []
+    h.state.execHandler = (cmd, args) => {
+      const line = args.join(' ')
+      if (line.includes('rev-parse --abbrev-ref HEAD')) {
+        return { stdout: `${detached ? 'HEAD' : 'master'}\n` }
+      }
+      if (line.includes('--symbolic-full-name')) {
+        const spec = args[args.length - 1]
+        if (spec === '@{u}') {
+          return detached
+            ? { error: new Error('no upstream'), stderr: 'no upstream' }
+            : { stdout: 'origin/master\n' }
+        }
+        if (spec === 'master@{u}') return { stdout: 'origin/master\n' }
+        return { error: new Error('no upstream'), stderr: 'no upstream' }
+      }
+      if (line.includes('rev-parse --verify --quiet refs/heads/master')) {
+        return { stdout: 'localsha\n' }
+      }
+      if (line.includes('rev-parse --verify --quiet refs/remotes/origin/master')) {
+        return { stdout: 'remotesha\n' }
+      }
+      if (line.includes('rev-parse --verify')) {
+        return { error: new Error('not found'), stderr: 'not found' }
+      }
+      if (line.includes('checkout --detach')) {
+        detached = true
+        return { stdout: 'ok\n' }
+      }
+      if (line.includes('checkout master')) {
+        detached = false
+        checkouts.push('master')
+        return { stdout: 'ok\n' }
+      }
+      if (line.includes('fetch')) return { stdout: '' }
+      if (line.includes('status')) return { stdout: '' }
+      if (line.includes('rev-list')) return { stdout: '2\n' }
+      if (line.includes('pull --ff-only')) {
+        if (detached) {
+          return {
+            error: new Error('You are not currently on a branch'),
+            stderr: 'You are not currently on a branch'
+          }
+        }
+        pulls += 1
+        return { stdout: 'ok\n' }
+      }
+      if (line.includes('rev-parse HEAD')) {
+        return { stdout: `${detached ? 'tagsha' : 'newsha'}\n` }
+      }
+      if (line.includes('rev-parse --short')) {
+        return { stdout: `${detached ? 'tagsha' : 'newsha'}\n` }
+      }
+      if (line.includes('describe')) return { stdout: 'v0.50.0\n' }
+      return { stdout: '' }
+    }
+
+    const stable = await runUpdate({ updateDeps: false })
+    expect(stable.status).toBe('done')
+    expect(detached).toBe(true)
+    const marker = JSON.parse(fget(ENV_MARKER) || '{}')
+    expect(marker.comfyGitBranch).toBe('master')
+    expect(marker.comfyChannel).toBe('stable')
+
+    // Switching to nightly must work even though stable left HEAD detached.
+    h.state.instances[0].updateChannel = 'nightly'
+    const info = await comfyUpdaterService.check('inst-1')
+    expect(info.error).toBeUndefined()
+    expect(info.updatable).toBe(true)
+    expect(info.behindCount).toBe(2)
+
+    const nightly = await runUpdate({ updateDeps: false })
+    expect(nightly.status).toBe('done')
+    expect(checkouts).toEqual(['master'])
+    expect(pulls).toBe(1)
+    expect(JSON.parse(fget(ENV_MARKER) || '{}').comfyChannel).toBe('nightly')
+  })
+
+  it('gives a truthful error when detached HEAD has no branch to reattach', async () => {
+    seedGitInstall({ withVenv: true, withReq: false })
+    let pulls = 0
+    let resets = 0
+    h.state.execHandler = (cmd, args) => {
+      const line = args.join(' ')
+      if (line.includes('rev-parse --abbrev-ref HEAD')) return { stdout: 'HEAD\n' }
+      if (line.includes('symbolic-ref')) {
+        return { error: new Error('no origin/HEAD'), stderr: 'no origin/HEAD' }
+      }
+      if (line.includes('rev-parse --verify')) return { stdout: '' }
+      if (line.includes('for-each-ref')) return { stdout: '' }
+      if (line.includes('rev-parse HEAD')) return { stdout: 'oldsha\n' }
+      if (line.includes('status')) return { stdout: '' }
+      if (line.includes('pull')) {
+        pulls += 1
+        return { stdout: '' }
+      }
+      if (line.includes('reset')) {
+        resets += 1
+        return { stdout: '' }
+      }
+      return { stdout: '' }
+    }
+    const p = await runUpdate({ updateDeps: false })
+    expect(p.status).toBe('failed')
+    expect(p.error).toMatch(/detached|tracking or default branch|Cannot update nightly/i)
+    expect(pulls).toBe(0)
+    expect(resets).toBe(0)
+    expect(p.steps.find((s) => s.id === 'rollback')?.status).toBe('skipped')
+  })
+
+  it('attaches a branch without upstream to origin/<branch> before pulling', async () => {
+    seedGitInstall({ withVenv: true, withReq: false })
+    let attached = false
+    let pulls = 0
+    h.state.execHandler = (cmd, args) => {
+      const line = args.join(' ')
+      if (line.includes('rev-parse --abbrev-ref HEAD')) return { stdout: 'master\n' }
+      if (line.includes('--symbolic-full-name')) {
+        return attached
+          ? { stdout: 'origin/master\n' }
+          : { error: new Error('no upstream'), stderr: 'no upstream' }
+      }
+      if (line.includes('branch --set-upstream-to')) {
+        attached = true
+        return { stdout: 'ok\n' }
+      }
+      if (line.includes('rev-parse --verify --quiet refs/remotes/origin/master')) {
+        return { stdout: 'remotesha\n' }
+      }
+      if (line.includes('rev-parse --verify')) {
+        return { error: new Error('not found'), stderr: 'not found' }
+      }
+      if (line.includes('rev-parse HEAD')) return { stdout: 'oldsha\n' }
+      if (line.includes('status')) return { stdout: '' }
+      if (line.includes('pull --ff-only')) {
+        pulls += 1
+        return { stdout: 'ok\n' }
+      }
+      if (line.includes('rev-parse --short')) return { stdout: 'newsha\n' }
+      return { stdout: '' }
+    }
+    const p = await runUpdate({ updateDeps: false })
+    expect(p.status).toBe('done')
+    expect(attached).toBe(true)
+    expect(pulls).toBe(1)
+  })
+})
+
+describe('0.2.7 WP2: rollback metadata, node snapshots and tree truth', () => {
+  it('restores the previous env marker when in-run verification rolls back', async () => {
+    seedZipInstall({ withVenv: true, withReq: false })
+    const previous = JSON.stringify({
+      comfyVersion: '0.46.0',
+      comfyChannel: 'stable',
+      comfyCommit: 'oldsha'
+    })
+    h.writeFile(ENV_MARKER, previous)
+    h.state.selfcheckResult = { ok: false, exitCode: 1, output: 'crash' }
+    const p = await runUpdate({ updateDeps: false })
+    expect(p.status).toBe('failed')
+    expect(fget(ENV_MARKER)).toBe(previous)
+    expect(fhas(join(COMFY, 'env-marker.json'))).toBe(false)
+    expect(probeComfyVersion(COMFY)).toBe('0.46.0')
+  })
+
+  it('removes the marker when no marker existed before a failed update', async () => {
+    seedZipInstall({ withVenv: true, withReq: false })
+    expect(fhas(ENV_MARKER)).toBe(false)
+    h.state.selfcheckResult = { ok: false, exitCode: 1, output: 'crash' }
+    const p = await runUpdate({ updateDeps: false })
+    expect(p.status).toBe('failed')
+    expect(fhas(ENV_MARKER)).toBe(false)
+  })
+
+  it('journal rollback restores env marker and node versions', async () => {
+    const backup = 'C:/fake/.cp-backups/journal-env'
+    h.mkdirPath(backup)
+    h.writeFile(join(backup, 'manifest.json'), JSON.stringify({ kind: 'files' }))
+    h.writeFile(join(backup, 'inventory.json'), JSON.stringify(['main.py']))
+    h.writeFile(join(backup, 'main.py'), 'old')
+    const previous = JSON.stringify({ comfyVersion: '0.40.0', comfyChannel: 'stable' })
+    h.writeFile(
+      join(backup, 'env-marker.json'),
+      JSON.stringify({ exists: true, content: previous })
+    )
+    h.mkdirPath(COMFY)
+    h.writeFile(join(COMFY, 'main.py'), 'new')
+    h.writeFile(ENV_MARKER, JSON.stringify({ comfyVersion: '0.50.0', comfyChannel: 'nightly' }))
+    h.state.restoreErr = new Error('node restore boom')
+    svc.writeJournal({
+      instanceId: 'inst-1',
+      comfyDir: COMFY,
+      backupPath: backup,
+      backupKind: 'files',
+      startedAt: 1,
+      nodeSnapshotId: 'snap-restore'
+    })
+    const ok = await comfyUpdaterService.rollbackFromJournal('inst-1')
+    expect(ok).toBe(true)
+    expect(fget(join(COMFY, 'main.py'))).toBe('old')
+    expect(fget(ENV_MARKER)).toBe(previous)
+    expect(fhas(join(COMFY, 'env-marker.json'))).toBe(false)
+    expect(
+      nodePackService.restoreNodeVersions as unknown as ReturnType<typeof vi.fn>
+    ).toHaveBeenCalledWith('snap-restore', 'inst-1')
+  })
+
+  it('rolls back an UpdateAbortedNoTreeChange when git already moved HEAD', async () => {
+    seedGitInstall({ withVenv: true, withReq: false })
+    let head = 'oldsha'
+    const resets: string[] = []
+    h.state.execHandler = (cmd, args) => {
+      const line = args.join(' ')
+      if (line.includes('rev-parse HEAD')) return { stdout: `${head}\n` }
+      if (line.includes('status')) return { stdout: '' }
+      if (line.includes('rev-parse --abbrev-ref HEAD')) return { stdout: 'master\n' }
+      if (line.includes('--symbolic-full-name')) return { stdout: 'origin/master\n' }
+      if (line.includes('pull --ff-only')) {
+        head = 'newsha'
+        return {
+          error: new Error('partial failure after moving HEAD'),
+          stderr: 'partial failure after moving HEAD'
+        }
+      }
+      if (line.includes('reset --hard')) {
+        resets.push(line)
+        return { stdout: '' }
+      }
+      return { stdout: 'oldsha\n' }
+    }
+    const p = await runUpdate({ updateDeps: false })
+    expect(p.status).toBe('failed')
+    expect(resets).toHaveLength(1)
+    expect(resets[0]).toContain('oldsha')
+    expect(p.steps.find((s) => s.id === 'rollback')?.status).toBe('done')
+  })
+
+  it('does not assume no tree change when the pre-fetch snapshot is unavailable', async () => {
+    seedGitInstall({ withVenv: true, withReq: false })
+    let headReads = 0
+    let resets = 0
+    h.state.execHandler = (cmd, args) => {
+      const line = args.join(' ')
+      if (line.includes('rev-parse HEAD')) {
+        headReads += 1
+        if (headReads === 1) return { stdout: 'oldsha\n' }
+        return { error: new Error('git probe failed'), stderr: 'git probe failed' }
+      }
+      if (line.includes('status')) return { stdout: '' }
+      if (line.includes('rev-parse --abbrev-ref HEAD')) return { stdout: 'master\n' }
+      if (line.includes('--symbolic-full-name')) return { stdout: 'origin/master\n' }
+      if (line.includes('pull --ff-only')) {
+        return { error: new Error('pull failed'), stderr: 'pull failed' }
+      }
+      if (line.includes('reset --hard')) {
+        resets += 1
+        return { stdout: '' }
+      }
+      return { stdout: 'oldsha\n' }
+    }
+    const p = await runUpdate({ updateDeps: false })
+    expect(p.status).toBe('failed')
+    expect(resets).toBe(1)
+    expect(p.steps.find((s) => s.id === 'rollback')?.status).toBe('done')
+  })
+})
+
+describe('0.2.7 WP2: torch index precedence', () => {
+  it('pip path never lets the generic pipIndex override the torch --index-url', async () => {
+    seedGitInstall({ withVenv: true, withReq: false })
+    const prev = h.state.settings.pipIndex
+    h.state.settings.pipIndex = 'https://generic-mirror.example/simple'
+    h.state.uvInstalled = false
+    const torchCalls: string[][] = []
+    h.state.execHandler = (cmd, args) => {
+      const line = args.join(' ')
+      if (line.includes('pull')) return { stdout: 'ok\n' }
+      if (line.includes('rev-parse')) return { stdout: 'sha\n' }
+      if (line.includes('torch')) {
+        torchCalls.push([...args])
+        if (torchCalls.length === 1) {
+          return { error: new Error('mirror down'), stderr: 'mirror down' }
+        }
+        return { stdout: 'ok\n' }
+      }
+      if (line.includes('pip')) return { stdout: 'ok\n' }
+      return { stdout: '' }
+    }
+    try {
+      const p = await runUpdate({ torchChannel: 'cu126' })
+      expect(p.status).toBe('done')
+      expect(torchCalls.length).toBe(2)
+      for (const call of torchCalls) {
+        expect(call).not.toContain('-i')
+        expect(call.join(' ')).not.toContain('generic-mirror.example')
+      }
+      const first = torchCalls[0]
+      expect(first[first.indexOf('--index-url') + 1]).toBe('https://mirror.example/whl/cu126')
+      const second = torchCalls[1]
+      expect(second[second.indexOf('--index-url') + 1]).toBe(
+        'https://download.pytorch.org/whl/cu126'
+      )
+    } finally {
+      h.state.settings.pipIndex = prev
+    }
+  })
+
+  it('uv path uses the torch index and never the generic pipIndex', async () => {
+    seedGitInstall({ withVenv: true, withReq: false })
+    const prev = h.state.settings.pipIndex
+    h.state.settings.pipIndex = 'https://generic-mirror.example/simple'
+    h.state.uvInstalled = true
+    const torchCalls: string[][] = []
+    h.state.execHandler = (cmd, args) => {
+      const line = `${cmd} ${args.join(' ')}`
+      if (line.includes('pull')) return { stdout: 'ok\n' }
+      if (line.includes('rev-parse')) return { stdout: 'sha\n' }
+      if (line.includes('torch')) {
+        torchCalls.push([`${cmd}`, ...args])
+        return { stdout: 'ok\n' }
+      }
+      return { stdout: '' }
+    }
+    try {
+      const p = await runUpdate({ torchChannel: 'cu126' })
+      expect(p.status).toBe('done')
+      expect(torchCalls.length).toBeGreaterThan(0)
+      const call = torchCalls[0]
+      expect(call).not.toContain('-i')
+      expect(call.join(' ')).not.toContain('generic-mirror.example')
+      expect(call[call.indexOf('--index-url') + 1]).toBe('https://mirror.example/whl/cu126')
+    } finally {
+      h.state.settings.pipIndex = prev
+    }
+  })
+})
+
+describe('0.2.7 WP2: deterministic zip nightly checks', () => {
+  function mockZipApi(tag?: string): void {
+    h.state.sessionFetch = async (url: string) => {
+      if (url.includes('/releases/latest')) {
+        if (!tag) return { ok: false, status: 500, json: async () => ({}) }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ tag_name: tag, prerelease: false })
+        }
+      }
+      if (url.includes('/commits/master')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sha: 'bbbbbbbbbbbb1234',
+            commit: { committer: { date: '2026-06-01T00:00:00Z' } }
+          })
+        }
+      }
+      return { ok: false, status: 404, json: async () => ({}) }
+    }
+  }
+
+  it('compares semantic-versioned zip installs against the latest release deterministically', async () => {
+    seedZipInstall({ withVenv: true, withReq: false })
+    h.writeFile(join(COMFY, 'pyproject.toml'), '[project]\nversion = "0.46.0"\n')
+    mockZipApi('v0.50.0')
+    let info = await comfyUpdaterService.check('inst-1')
+    expect(info.source).toBe('zip')
+    expect(info.current).toBe('0.46.0')
+    expect(info.updatable).toBe(true)
+
+    h.writeFile(join(COMFY, 'pyproject.toml'), '[project]\nversion = "0.50.0"\n')
+    info = await comfyUpdaterService.check('inst-1')
+    expect(info.updatable).toBe(false)
+    expect(info.unknown).toBeUndefined()
+
+    h.writeFile(join(COMFY, 'pyproject.toml'), '[project]\nversion = "0.51.0"\n')
+    info = await comfyUpdaterService.check('inst-1')
+    expect(info.updatable).toBe(false)
+  })
+
+  it('reports unknown rather than updatable:true when semver has no release tag to compare', async () => {
+    seedZipInstall({ withVenv: true, withReq: false })
+    h.writeFile(join(COMFY, 'pyproject.toml'), '[project]\nversion = "0.46.0"\n')
+    mockZipApi(undefined)
+    const info = await comfyUpdaterService.check('inst-1')
+    expect(info.source).toBe('zip')
+    expect(info.updatable).toBe(false)
+    expect(info.unknown).toBe(true)
+    expect(info.error).toMatch(/Could not determine/)
+  })
+
+  it('uses commit provenance even when the display version is semantic', async () => {
+    seedZipInstall({ withVenv: true, withReq: false })
+    h.writeFile(join(COMFY, 'pyproject.toml'), '[project]\nversion = "0.46.0"\n')
+    h.writeFile(ENV_MARKER, JSON.stringify({ comfyCommit: 'bbbbbbbbbbbb', comfyVersion: '0.46.0' }))
+    mockZipApi('v0.51.0')
+    const info = await comfyUpdaterService.check('inst-1')
+    expect(info.updatable).toBe(false)
+    expect(info.latestCommit).toBe('bbbbbbbbbbbb')
+  })
+})
+
+describe('0.2.7 WP2: TOFU pin retention and temp archive cleanup', () => {
+  it('keeps a newly written stable archive pin after post-source verification failure', async () => {
+    h.state.instances[0].updateChannel = 'stable'
+    seedZipInstall({ withVenv: true, withReq: false })
+    h.state.sessionFetch = async (url: string) => {
+      if (url.includes('/releases/latest')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ tag_name: 'v0.46.0', prerelease: false })
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => '4' },
+        arrayBuffer: async () => new TextEncoder().encode('z').buffer
+      }
+    }
+    h.state.unzipImpl = (_zip, dest) => {
+      h.writeFile(join(dest, 'main.py'), 'new')
+    }
+    h.state.selfcheckResult = { ok: false, exitCode: 1, output: 'crash' }
+    const p = await runUpdate({ updateDeps: false })
+    expect(p.status).toBe('failed')
+    expect(fget(PINS_FILE) || '').toContain('v0.46.0')
+    expect(
+      Object.keys(h.state.files).some(
+        (k) => k.includes('.comfypilot-archive-pins') && k.includes('.tmp')
+      )
+    ).toBe(false)
+  })
+
+  it('cleans the downloaded archive when cancelled before extraction', async () => {
+    h.mkdirPath(COMFY)
+    h.state.sessionFetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => '3' },
+      arrayBuffer: async () => new TextEncoder().encode('zip').buffer
+    })
+    const originalRunning = admin.running
+    admin.running = true
+    admin.cancelledEpoch = admin.runEpoch
+    try {
+      await expect(svc.fetchAndOverlayZip(COMFY, 'v0.46.0')).rejects.toThrow(/cancelled/i)
+    } finally {
+      admin.running = originalRunning
+      admin.cancelledEpoch = -1
+    }
+    expect(Object.keys(h.state.files).some((k) => k.includes('._comfyui_update_'))).toBe(false)
+    expect(
+      (h.state.dirs.get(key(dirname(COMFY))) || []).some((n) => n.startsWith('._comfyui_update_'))
+    ).toBe(false)
   })
 })

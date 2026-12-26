@@ -1,6 +1,14 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, expect, it, vi, beforeEach, afterAll } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 
@@ -144,6 +152,7 @@ function cleanArchives(): void {
 
 beforeEach(() => {
   cleanArchives()
+  rmSync(join(root, '.comfypilot-env.json'), { force: true })
   h.created = false
   h.failVenv = false
   h.upserts = []
@@ -314,5 +323,61 @@ describe('migrateInstancePython (0.2.0)', () => {
     // The source venv is restored (the success-path archive from the previous
     // test is intentionally kept for rollback, so only its presence is not an
     // error here).
+  })
+
+  it('keeps the original venv intact when archiving fails (P0 data-loss fix)', async () => {
+    writeFileSync(venvPython(venv), 'ORIGINAL-312')
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-02T03:04:05.678Z'))
+    const archived = `${venv}.pre-313-2026-01-02T03-04-05-678Z`
+    mkdirSync(archived, { recursive: true })
+    writeFileSync(join(archived, 'occupied'), 'x')
+    try {
+      const { migrateInstancePython } = await import('../../src/main/services/pythonMigration')
+      await expect(migrateInstancePython('i1')).rejects.toThrow(/Could not archive the old venv/)
+      // The original venv must not have been deleted by the catch cleanup.
+      expect(readFileSync(venvPython(venv), 'utf-8')).toBe('ORIGINAL-312')
+      expect(h.torchInstalled).toBe(0)
+      const failed = h.upserts.at(-1) as Record<string, unknown>
+      expect(failed.migrationState).toBe('failed')
+      expect(String(failed.migrationError)).toMatch(/Could not archive/)
+    } finally {
+      vi.useRealTimers()
+      rmSync(archived, { recursive: true, force: true })
+    }
+  })
+
+  it('removes only the new venv and restores the original after a post-archive failure', async () => {
+    writeFileSync(venvPython(venv), 'ORIGINAL-312')
+    h.torchJson = '{"v": "2.6.0"}'
+    const { migrateInstancePython } = await import('../../src/main/services/pythonMigration')
+    await expect(migrateInstancePython('i1')).rejects.toThrow(/below ComfyUI/)
+    expect(readFileSync(venvPython(venv), 'utf-8')).toBe('ORIGINAL-312')
+    expect(readdirSync(root).filter((n) => n.startsWith('.venv.pre-313-'))).toHaveLength(0)
+    expect((h.upserts.at(-1) as Record<string, unknown>).migrationState).toBe('failed')
+  })
+
+  it('merge-writes the env marker and preserves existing fields', async () => {
+    const marker = join(root, '.comfypilot-env.json')
+    writeFileSync(
+      marker,
+      JSON.stringify({
+        torchChannel: 'cu126',
+        comfyVersion: '0.50.0',
+        comfyZipSha256: 'abcdef012345',
+        unknownField: { keep: true }
+      })
+    )
+    const { migrateInstancePython } = await import('../../src/main/services/pythonMigration')
+    const result = await migrateInstancePython('i1')
+    expect(result.ok).toBe(true)
+    const data = JSON.parse(readFileSync(marker, 'utf-8')) as Record<string, unknown>
+    expect(data.torchChannel).toBe('cu126')
+    expect(data.comfyVersion).toBe('0.50.0')
+    expect(data.comfyZipSha256).toBe('abcdef012345')
+    expect(data.unknownField).toEqual({ keep: true })
+    expect(data.venvPath).toBe(venv)
+    expect(data.pythonVersion).toBe('3.13.18')
+    expect(typeof data.migratedAt).toBe('number')
   })
 })

@@ -171,7 +171,7 @@ describe('uiWorkflowToApiPrompt', () => {
     expect(api['3'].inputs.model).toBeUndefined()
   })
 
-  it('rewires through muted / bypassed nodes (mode 2 and 4)', () => {
+  it('does not treat muted nodes (mode 2) as bypass passthrough', () => {
     const nodes = [
       {
         id: 10,
@@ -189,30 +189,227 @@ describe('uiWorkflowToApiPrompt', () => {
         widgets_values: [1, 'fixed', 10, 7, 'euler', 'normal', 1]
       },
       {
-        id: 12,
-        type: 'LoraLoader',
-        mode: 4,
-        inputs: [{ name: 'model', link: 101 }],
-        outputs: [{ links: [102] }],
-        widgets_values: ['l.safetensors', 0.8, 0.8]
-      },
-      {
         id: 5,
         type: 'VAEDecode',
-        inputs: [{ name: 'samples', link: 102 }],
+        inputs: [{ name: 'samples', link: 101 }],
         widgets_values: []
       }
     ]
     const links: Array<[number, number, number, number, number, string]> = [
       [100, 10, 0, 3, 0, 'MODEL'],
-      [101, 3, 0, 12, 0, 'MODEL'],
-      [102, 12, 0, 5, 0, 'MODEL']
+      [101, 3, 0, 5, 0, 'MODEL']
     ]
     const api = uiWorkflowToApiPrompt({ nodes, links })
-    // muted/bypassed nodes are skipped as outputs but reconnected through
+    // muted node is skipped and its output link must NOT reconnect upstream
     expect(api['3']).toBeUndefined()
+    expect(api['5'].inputs.samples).toBeUndefined()
+  })
+
+  it('rewires through bypassed nodes (mode 4), preferring type-compatible slots', () => {
+    const nodes = [
+      {
+        id: 10,
+        type: 'CheckpointLoaderSimple',
+        inputs: [],
+        outputs: [{ name: 'MODEL', type: 'MODEL', links: [100] }],
+        widgets_values: ['m.safetensors']
+      },
+      {
+        id: 12,
+        type: 'LoraLoader',
+        mode: 4,
+        inputs: [
+          { name: 'clip', link: null, type: 'CLIP' },
+          { name: 'model', link: 100, type: 'MODEL' }
+        ],
+        outputs: [{ name: 'MODEL', type: 'MODEL', links: [101] }],
+        widgets_values: ['l.safetensors', 0.8, 0.8]
+      },
+      {
+        id: 5,
+        type: 'KSampler',
+        inputs: [{ name: 'model', link: 101, type: 'MODEL' }],
+        widgets_values: [1, 'fixed', 10, 7, 'euler', 'normal', 1]
+      }
+    ]
+    const links: Array<[number, number, number, number, number, string]> = [
+      [100, 10, 0, 12, 1, 'MODEL'],
+      [101, 12, 0, 5, 0, 'MODEL']
+    ]
+    const api = uiWorkflowToApiPrompt({ nodes, links })
+    expect(api['12']).toBeUndefined()
+    // output slot 0 (MODEL) is at input slot 1, not slot 0 (CLIP)
+    expect(api['5'].inputs.model).toEqual(['10', 0])
+  })
+
+  it('does not rewire a bypassed node when no input type matches the output', () => {
+    const nodes = [
+      {
+        id: 10,
+        type: 'CLIPTextEncode',
+        inputs: [],
+        outputs: [{ name: 'CONDITIONING', type: 'CONDITIONING', links: [100] }],
+        widgets_values: ['prompt']
+      },
+      {
+        id: 12,
+        type: 'MysteryBypass',
+        mode: 4,
+        inputs: [{ name: 'conditioning', link: 100, type: 'CONDITIONING' }],
+        outputs: [{ name: 'MODEL', type: 'MODEL', links: [101] }],
+        widgets_values: []
+      },
+      {
+        id: 5,
+        type: 'VAEDecode',
+        inputs: [{ name: 'samples', link: 101, type: 'LATENT' }],
+        widgets_values: []
+      }
+    ]
+    const links: Array<[number, number, number, number, number, string]> = [
+      [100, 10, 0, 12, 0, 'CONDITIONING'],
+      [101, 12, 0, 5, 0, 'LATENT']
+    ]
+    const api = uiWorkflowToApiPrompt({ nodes, links })
+    expect(api['5'].inputs.samples).toBeUndefined()
+  })
+
+  it('falls back to same-index routing for bypassed nodes without type metadata', () => {
+    const nodes = [
+      {
+        id: 10,
+        type: 'CheckpointLoaderSimple',
+        inputs: [],
+        outputs: [{ links: [100] }],
+        widgets_values: ['m.safetensors']
+      },
+      {
+        id: 12,
+        type: 'LoraLoader',
+        mode: 4,
+        inputs: [{ name: 'model', link: 100 }],
+        outputs: [{ links: [101] }],
+        widgets_values: ['l.safetensors', 0.8, 0.8]
+      },
+      {
+        id: 5,
+        type: 'VAEDecode',
+        inputs: [{ name: 'samples', link: 101 }],
+        widgets_values: []
+      }
+    ]
+    const links: Array<[number, number, number, number, number, string]> = [
+      [100, 10, 0, 12, 0, 'MODEL'],
+      [101, 12, 0, 5, 0, 'MODEL']
+    ]
+    const api = uiWorkflowToApiPrompt({ nodes, links })
     expect(api['12']).toBeUndefined()
     expect(api['5'].inputs.samples).toEqual(['10', 0])
+  })
+
+  it('injects PrimitiveNode values instead of stale target widgets_values', () => {
+    const api = uiWorkflowToApiPrompt({
+      nodes: [
+        {
+          id: 10,
+          type: 'PrimitiveNode',
+          outputs: [{ name: 'STRING', links: [100] }],
+          widgets_values: ['fresh prompt']
+        },
+        {
+          id: 3,
+          type: 'CLIPTextEncode',
+          inputs: [{ name: 'text', link: 100, widget: { name: 'text' }, type: 'STRING' }],
+          widgets_values: ['stale prompt']
+        }
+      ],
+      links: [[100, 10, 0, 3, 0, 'STRING']]
+    })
+    expect(api['10']).toBeUndefined()
+    expect(api['3'].inputs.text).toBe('fresh prompt')
+  })
+
+  it('injects PrimitiveNode values from object widgets and through Reroute chains', () => {
+    const api = uiWorkflowToApiPrompt({
+      nodes: [
+        {
+          id: 10,
+          type: 'PrimitiveNode',
+          outputs: [{ name: 'INT', links: [100] }],
+          widgets_values: { value: 4242 }
+        },
+        { id: 11, type: 'Reroute', inputs: [{ name: 'input', link: 100 }] },
+        {
+          id: 3,
+          type: 'KSampler',
+          inputs: [{ name: 'seed', link: 101, widget: { name: 'seed' }, type: 'INT' }],
+          widgets_values: [7, 'randomize', 20, 8, 'euler', 'normal', 1]
+        }
+      ],
+      links: [
+        [100, 10, 0, 11, 0, 'INT'],
+        [101, 11, 0, 3, 0, 'INT']
+      ]
+    })
+    expect(api['3'].inputs.seed).toBe(4242)
+    expect(api['3'].inputs.steps).toBe(20)
+    expect(api['3'].inputs.cfg).toBe(8)
+  })
+
+  it('maps named object widgets_values entries by input/widget name', () => {
+    const api = uiWorkflowToApiPrompt({
+      nodes: [
+        {
+          id: 3,
+          type: 'KSampler',
+          widgets_values: {
+            seed: 123,
+            control_after_generate: 'fixed',
+            steps: 18,
+            cfg: 6.5,
+            sampler_name: 'euler',
+            scheduler: 'normal',
+            denoise: 0.9
+          }
+        },
+        {
+          id: 4,
+          type: 'CustomNamedNode',
+          inputs: [
+            { name: 'alpha', widget: { name: 'alpha' } },
+            { name: 'beta', widget: { name: 'beta' } }
+          ],
+          widgets_values: { beta: 'two', alpha: 1, upload: 'ignored.png' }
+        }
+      ]
+    })
+    expect(api['3'].inputs.seed).toBe(123)
+    expect(api['3'].inputs.steps).toBe(18)
+    expect(api['3'].inputs.cfg).toBe(6.5)
+    expect(api['3'].inputs).not.toHaveProperty('control_after_generate')
+    expect(api['4'].inputs.alpha).toBe(1)
+    expect(api['4'].inputs.beta).toBe('two')
+    expect(api['4'].inputs).not.toHaveProperty('upload')
+  })
+
+  it('rejects empty UI graphs and unsupported subgraph definitions', () => {
+    expect(() => toApiPrompt({ nodes: [] })).toThrow(/empty/i)
+    expect(() =>
+      uiWorkflowToApiPrompt({
+        nodes: [{ id: 1, type: 'KSampler', widgets_values: [1] }],
+        definitions: { subgraphs: [{ id: 'sg-1', nodes: [] }] }
+      })
+    ).toThrow(/subgraph/i)
+    expect(() =>
+      toApiPrompt({ nodes: [{ id: 1, type: 'SubgraphNode', widgets_values: [] }] })
+    ).toThrow(/subgraph/i)
+    // Empty definitions (emitted by newer frontends without subgraphs) are fine.
+    expect(
+      toApiPrompt({
+        nodes: [{ id: 1, type: 'SaveImage', widgets_values: ['out'] }],
+        definitions: { subgraphs: [] }
+      })['1'].class_type
+    ).toBe('SaveImage')
   })
 
   it('returns null when a muted node has no usable input link', () => {

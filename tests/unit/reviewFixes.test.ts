@@ -115,7 +115,7 @@ describe('workflow pair delete + recovery', () => {
     const dir = join(ROOT, 'lib-del')
     mkdirSync(dir, { recursive: true })
     const src = join(dir, 'mine.json')
-    writeFileSync(src, '{"nodes":[],"links":[]}')
+    writeFileSync(src, '{"nodes":[{"id":1,"type":"A"}],"links":[]}')
     const rec = await workflowService.importFile(src)
     expect(existsSync(rec.path)).toBe(true)
     await workflowService.remove(rec.id)

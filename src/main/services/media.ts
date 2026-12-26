@@ -33,6 +33,7 @@ import {
 } from './security'
 import { isMediaServable } from '@shared/mediaTypes'
 import type { ModelRecord } from '@shared/types'
+import { assertTrustedModelPath } from './model'
 
 /**
  * Thumbnail pipeline (PLAN: 缩略图存 userData/cache)
@@ -432,6 +433,19 @@ export class RenameService {
         results.push({ from: id, to: '', ok: false, error: 'not found' })
         continue
       }
+      // 0.2.7: a DB/backup record must not let batchRename rename arbitrary files.
+      try {
+        assertTrustedModelPath(rec.path)
+      } catch (e) {
+        results.push({
+          from: rec.path,
+          to: '',
+          ok: false,
+          error: e instanceof Error ? e.message : String(e)
+        })
+        index += 1
+        continue
+      }
       const newName = pattern
         .replace(/\{name\}/g, rec.name.replace(/[\\/]/g, '_'))
         .replace(/\{category\}/g, rec.category)
@@ -453,7 +467,7 @@ export class RenameService {
         index += 1
         continue
       }
-      const ext = extname(rec.fileName)
+      const ext = extname(rec.path)
       const dest = join(dirname(rec.path), `${safeBase}${ext}`)
       index += 1
       if (dest === rec.path) {

@@ -4,6 +4,7 @@ import {
   normalizePipName,
   parsePipRequirement,
   comparePipVersions,
+  evaluateMarker,
   versionSatisfies,
   isValidPipSpec
 } from '../../src/shared/pipVersion'
@@ -133,6 +134,50 @@ describe('comparePipVersions', () => {
     expect(comparePipVersions('1.0a1', '1.0.1')).toBe(-1)
     expect(comparePipVersions('2.2.0+cu130abc', '2.2.0+cu130xyz')).toBe(-1)
     expect(comparePipVersions('2.2.0+cu130', '2.2.0+cu130')).toBe(0)
+  })
+})
+
+describe('environment marker precedence and python_version (0.2.7 WP2)', () => {
+  const linux = {
+    pythonVersion: '3.13.18',
+    sysPlatform: 'linux',
+    platformSystem: 'Linux',
+    osName: 'posix'
+  }
+  const table: Array<[string, Record<string, string>, boolean | null]> = [
+    // python_version is MAJOR.MINOR; python_full_version keeps the patch.
+    ['python_version == "3.13"', linux, true],
+    ['python_version == "3.13.18"', linux, false],
+    ['python_full_version == "3.13.18"', linux, true],
+    ['python_version >= "3.13" and python_version < "3.14"', linux, true],
+    ['python_version >= "3.13.1"', linux, false],
+    // `and` binds tighter than `or` (old left-to-right returned null here).
+    ['python_version >= "3" or python_version < "3" and extra == "cuda"', linux, true],
+    ['extra == "cuda" and python_version < "3" or python_version >= "3"', linux, true],
+    // Parentheses override precedence and compose cleanly.
+    ['(python_version < "3" or python_version >= "3") and extra == "cuda"', linux, null],
+    ['python_version < "3" or (python_version >= "3" and extra == "cuda")', linux, null],
+    ['(python_version >= "3" or extra == "cuda") and sys_platform == "linux"', linux, true],
+    ['((python_version >= "3"))', linux, true],
+    // Explicit unary negation with three-valued logic.
+    ['not (sys_platform == "linux")', linux, false],
+    ['not (sys_platform == "win32")', linux, true],
+    ['not extra == "cuda"', linux, null],
+    // Failure/refusal cases must stay unknown rather than guess.
+    ['python_version >= "3.13', linux, null],
+    ['python_version >=', linux, null],
+    ['python_version >= "3.13" and', linux, null],
+    ['(python_version >= "3")', linux, true],
+    ['(python_version >= "3"', linux, null],
+    ['python_version >= "3")', linux, null],
+    ['unknown_marker == "x"', linux, null],
+    ['python_version >= "3" or unknown_marker == "x"', linux, true],
+    ['python_version < "3" and unknown_marker == "x"', linux, false],
+    ['python_version < "3" or unknown_marker == "x"', linux, null]
+  ]
+
+  it.each(table)('evaluates %s to %s', (marker, env, expected) => {
+    expect(evaluateMarker(marker, env)).toBe(expected)
   })
 })
 

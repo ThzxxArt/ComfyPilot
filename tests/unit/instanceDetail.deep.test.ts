@@ -149,7 +149,8 @@ const attentionSelfTest = {
   computeCapability: '8.9',
   cudaAvailable: true,
   sageattention: { installed: true, version: '2.2.0', ok: true },
-  xformers: { installed: true, version: '0.0.36', ok: true }
+  xformers: { installed: true, version: '0.0.36', ok: true },
+  comfyKitchen: { installed: true, version: '0.2.45', ok: true }
 }
 const health = {
   instanceId: 'i1',
@@ -495,8 +496,19 @@ describe('InstanceDetailView deep coverage', () => {
       await state.installAttention('sageattention')
       await state.installAttention('xformers')
       await state.runAttentionSelfTest()
+      // Ensure the route still has an instance after the earlier operations.
+      state.instance = { ...instance, launchProfile: { vram: 'lowvram' } }
       await state.setSageAttention(true)
+      await state.setCkAttention(true)
+      expect(state.instance.launchProfile.attention).toBe('ck')
+      expect(state.profileDraft.attention).toBe('ck')
+      // Turning off a different backend must not clear the active one.
+      await state.setSageAttention(false)
+      expect(state.instance.launchProfile.attention).toBe('ck')
+      await state.setCkAttention(false)
+      expect(state.instance.launchProfile.attention).toBe('default')
       await state.setXformersDisabled(true)
+      expect(state.profileDraft.disableXformers).toBe(true)
       expect(state.recipeFor(failures[0])).toBeTruthy()
       expect(state.recipeFor({ ...failures[0], missingModule: '' })).toBeUndefined()
       expect(

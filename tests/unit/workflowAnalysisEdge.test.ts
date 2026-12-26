@@ -349,7 +349,7 @@ describe('workflow scan and service edge branches', () => {
   it('renames, tags and removes records with collision and source guards', async () => {
     const { workflowService } = await import('../../src/main/services/workflow')
     const { upsertWorkflow } = await import('../../src/main/services/db')
-    const a = await importGraph({ nodes: [] }, 'rename-a')
+    const a = await importGraph({ nodes: [{ id: 1, type: 'A' }] }, 'rename-a')
     expect((await workflowService.tag(a.id, ['  one ', 'one', '', 'two'])).tags).toEqual([
       'one',
       'two'
@@ -357,7 +357,7 @@ describe('workflow scan and service edge branches', () => {
     expect((await workflowService.favorite(a.id, true)).favorite).toBe(true)
     expect((await workflowService.rename(a.id, 'rename-a')).path).toBe(a.path)
 
-    const b = await importGraph({ nodes: [] }, 'rename-b')
+    const b = await importGraph({ nodes: [{ id: 1, type: 'A' }] }, 'rename-b')
     await expect(workflowService.rename(a.id, 'rename-b')).rejects.toThrow(/already exists/)
     const renamed = await workflowService.rename(a.id, 'rename-c')
     expect(renamed.path).toContain('rename-c.json')

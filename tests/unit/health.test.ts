@@ -211,4 +211,33 @@ describe('health service against real HTTP fixtures (0.2.5 WP2)', () => {
     const health = await instanceHealthService.check('i1')
     expect(health.state).toBe('stopped')
   })
+
+  it('uses the /api prefix for system_stats and queue probes', async () => {
+    instanceHealthService.start(ctx())
+    const health = await instanceHealthService.check('i1')
+    expect(health.state).toBe('healthy')
+    expect(server.requests).toContain('/api/system_stats')
+    expect(server.requests).toContain('/api/queue')
+    expect(server.requests.every((url) => url.startsWith('/api/'))).toBe(true)
+    expect(server.requests).not.toContain('/system_stats')
+    expect(server.requests).not.toContain('/queue')
+  })
+
+  it.each(['SIGKILL', 'SIGTERM'])(
+    'treats a %s-killed child (exitCode null) as process-gone/stopped',
+    async (sig) => {
+      const c = ctx()
+      const rt = c.runtimes.get('i1')!
+      // A signal-killed child keeps exitCode === null. The stale pid field
+      // must not rescue it; the live child handle is authoritative.
+      rt.process = { exitCode: null, signalCode: sig } as never
+      rt.pid = process.pid
+      instanceHealthService.start(c)
+      const health = await instanceHealthService.check('i1')
+      expect(health.processAlive).toBe(false)
+      expect(health.state).toBe('stopped')
+      expect(health.evidence).toContain('process-gone')
+      expect(server.requests).toEqual([])
+    }
+  )
 })

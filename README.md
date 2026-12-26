@@ -27,8 +27,8 @@
   <img src="https://img.shields.io/badge/Electron-45-47848F?style=for-the-badge&logo=electron&logoColor=white" alt="Electron 45">
   <img src="https://img.shields.io/badge/Vue-3-42B883?style=for-the-badge&logo=vuedotjs&logoColor=white" alt="Vue 3">
   <img src="https://img.shields.io/badge/TypeScript-6-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript 6">
-  <img src="https://img.shields.io/badge/tests-1930%20passing-22C55E?style=for-the-badge&logo=vitest&logoColor=white" alt="1930 tests passing">
-  <img src="https://img.shields.io/badge/coverage-66.8%25%20lines-8B5CF6?style=for-the-badge&logo=codecov&logoColor=white" alt="Coverage: 66.8% lines">
+  <img src="https://img.shields.io/badge/tests-2726%20passing-22C55E?style=for-the-badge&logo=vitest&logoColor=white" alt="2726 tests passing">
+  <img src="https://img.shields.io/badge/coverage-92.6%25%20lines-8B5CF6?style=for-the-badge&logo=codecov&logoColor=white" alt="Coverage: 92.6% lines">
 </p>
 
 <p align="center">
@@ -75,13 +75,13 @@ ComfyPilot **不替代** ComfyUI 的节点画布。它把画布之外的一切�
   <a href="https://github.com/ThzxxArt/ComfyPilot/releases/latest">
     <img src="https://img.shields.io/badge/Download-Windows%20x64-4F6EF7?style=for-the-badge&logo=windows11&logoColor=white" alt="Download ComfyPilot for Windows">
   </a>
-  <a href="https://github.com/ThzxxArt/ComfyPilot/releases/tag/v0.2.6">
-    <img src="https://img.shields.io/badge/Release-v0.2.6-22C55E?style=for-the-badge&logo=github&logoColor=white" alt="ComfyPilot v0.2.6">
+  <a href="https://github.com/ThzxxArt/ComfyPilot/releases/tag/v0.2.7">
+    <img src="https://img.shields.io/badge/Release-v0.2.7-22C55E?style=for-the-badge&logo=github&logoColor=white" alt="ComfyPilot v0.2.7">
   </a>
 </p>
 
 > [!WARNING]
-> **0.2.0 起只支持 Python 3.13.x。** IPC 通道、JSONC 数据格式（`schemaVersion: 2`）、备份格式与 Python 运行时均已升级且**不向下兼容**。首次启动会生成 `pre-upgrade-<ts>` 快照并做一次性 v1→v2 迁移；旧 3.12 实例会被阻断并进入迁移向导；cu124 通道已移除。
+> **0.2.0 起受管/验证运行时为 Python 3.13.x。** IPC 通道、JSONC 数据格式（`schemaVersion: 2`）、备份格式与 Python 运行时均已升级且**不向下兼容**。首次启动会生成 `pre-upgrade-<ts>` 快照并做一次性 v1→v2 迁移；旧 3.12 实例会被阻断并进入迁移向导；cu124 通道已移除。ComfyUI v0.50 上游已推荐 Python 3.12–3.14；ComfyPilot 0.2.7 仍以 3.13.18 为受管/验证运行时，并在 Doctor 文案中说明该边界。
 
 <a name="features"></a>
 
@@ -116,7 +116,9 @@ ComfyPilot **不替代** ComfyUI 的节点画布。它把画布之外的一切�
 - **就绪探测**：轮询 `/system_stats`，就绪后才打开 Frontend。
 - **启动脚本**：预览命令、一键导出 `.bat` / `.sh`（平台安全转义）。
 - **环境探测与诊断包**：解释器、Python / Torch / CUDA、venv 完整性；配置与日志摘要导出。
-- **在线能力**：`/system_stats` + `/features` + 资产系统状态；前端包版本一键对齐；ComfyUI 本体检查更新、备份回滚；启动自检与一键修复环境。
+- **在线能力**：`/system_stats` + `/features` + 资产系统状态；`server_boot_id` 重启感知；前端包版本一键对齐；ComfyUI 本体检查更新（stable/nightly）、备份回滚；启动自检与一键修复环境。
+- **注意力加速**：SageAttention 2.2 / Comfy Kitchen（INT8 attention）/ xFormers 状态、版本、安装/升级、自检与启动开关；修改后提示重启实例。
+- **0.50 启动参数**：结构化 `--max-concurrent-workflows`、双阈值 `--cache-ram`、`--use-ck-attention`，并支持 `--flag=value` 校验/警告与逐参数版本门槛。
 
 ### 模型库
 
@@ -218,14 +220,14 @@ flowchart TB
 
 ## 🧪 质量工程
 
-| 维度         | 现状                                                                                                                                               |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **测试**     | **1930 用例 / 148 文件**；含 `@vue/test-utils` 全页面挂载、preload 桥、Electron 主入口、IPC 域、任务中心与全组件冒烟。                             |
-| **覆盖率**   | statements **64.64%** · branches **53.84%** · functions **49.48%** · lines **66.80%**                                                              |
-| **覆盖分母** | **172 个运行时代码文件**：`src/main`、`src/preload`、`src/shared`、`src/renderer/src`；仅排除 `.d.ts` 与真实 Electron E2E 覆盖的 `bootstrap.cjs`。 |
-| **CI**       | Ubuntu + Windows 双平台；Node 24.19.0 固定；typecheck / lint / format / i18n / 硬编码 / 行为占比 / 正反例 / coverage / build / asar / E2E。        |
-| **E2E**      | 真实 Electron 启动、preload 桥、一次真实 IPC、渲染层 console 错误置红。                                                                            |
-| **反例门禁** | 任何含正向断言的测试文件必须至少有一个失败/拒绝用例；禁止 happy-path-only。                                                                        |
+| 维度         | 现状                                                                                                                                         |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| **测试**     | **2726 用例 / 210 文件**；含 `@vue/test-utils` 全页面挂载、preload 桥、Electron 主入口、IPC 域、任务中心与全组件冒烟。                       |
+| **覆盖率**   | statements **91.18%** · branches **85.20%** · functions **88.29%** · lines **92.56%**                                                        |
+| **覆盖分母** | **全部运行时源码**：`src/main`、`src/preload`、`src/shared`、`src/renderer/src`；仅排除 `.d.ts` 与真实 Electron E2E 覆盖的 `bootstrap.cjs`。 |
+| **CI**       | Ubuntu + Windows 双平台；Node 24.19.0 固定；typecheck / lint / format / i18n / 硬编码 / 行为占比 / 正反例 / coverage / build / asar / E2E。  |
+| **E2E**      | 真实 Electron 启动、preload 桥、一次真实 IPC、渲染层 console 错误置红。                                                                      |
+| **反例门禁** | 任何含正向断言的测试文件必须至少有一个失败/拒绝用例；禁止 happy-path-only。                                                                  |
 
 > [!NOTE]
 > **“绝对全面”指分母覆盖全部运行时代码，不是 100% 行覆盖。** 旧版 83% 是手选子集的数字；把 16 个页面视图与 Electron 入口纳入后，真实数字就是上面这组。门禁按实测 −2pp 设置全局下限，并对每个文件执行 `coverage-baseline.json` ratchet。
@@ -244,7 +246,7 @@ flowchart TB
 | VC++ Redistributable | Windows 运行 Electron 需要；缺失时启动会提示                          |
 | Python / Git / uv    | **无需预装**；一键装机自动下载便携运行时                              |
 
-1. 下载并运行 `ComfyPilot-0.2.6-win-x64.exe`。
+1. 下载并运行 `ComfyPilot-0.2.7-win-x64.exe`。
 2. 打开应用 → 空态三步引导 →「全自动安装」。
 3. 完成后「立即启动并打开 Frontend」→ 下载基础模型 → 出图。
 
@@ -267,7 +269,7 @@ npm run dev
 | ------------------------ | ---------------------------------- |
 | `npm run typecheck`      | `vue-tsc` + 主进程 `tsc`           |
 | `npm run typecheck:test` | 测试源码 tsc（CI 门禁）            |
-| `npm run test`           | 单元 + 集成（1930 用例）           |
+| `npm run test`           | 单元 + 集成（2726 用例）           |
 | `npm run test:coverage`  | 覆盖率 + 全局阈值 + 每文件 ratchet |
 | `npm run test:e2e`       | 真实 Electron 冒烟（需先 build）   |
 | `npm run lint:check`     | ESLint 只检查（CI 门禁）           |
@@ -359,6 +361,13 @@ cmd /c "node node_modules\electron-builder\cli.js --win --config electron-builde
 | 设置端点       | 镜像/索引等 URL 仅接受 http(s)，拒绝 `file:` / `javascript:`                                                  |
 | 单实例         | `requestSingleInstanceLock`（`--allow-multiple-instances` 可显式绕过）                                        |
 
+0.2.7 补充边界：
+
+- **更新 / 回滚**：journal / archive pins / provenance 按实例隔离；失败回滚恢复源码与版本元数据；应用自动更新信任检查 fail-closed（缺 files、非 HTTPS 或非受信仓库目标一律拒绝）。
+- **备份恢复**：pythonPath 必须是锚定解释器路径，模型记录必须在可信模型根与允许扩展名内；备份 apiKey 不导入，备份 modelScanRoots 不充当可信根。
+- **压缩包 / 下载**：`safeUnzip` 在独立 staging 解包，失败只清理 staging 不删原目录；拒绝 symlink/越界与超限条目；模型下载 416/206 未校验不得提升 `.part`，递归重试不丢 AbortController。
+- **进程 / 路径**：信号终止（`signalCode` 非空）即视为退出；路径 write capability 拒绝悬空/已存在 symlink 与 symlink 父目录，实例级 capability 必须匹配 instanceId；`instance.patch` 禁止改路径或借伪造 path 校验。
+
 危险操作（强杀、删模型、删节点、恢复备份）均需二次确认。
 
 </details>
@@ -384,7 +393,7 @@ cmd /c "node node_modules\electron-builder\cli.js --win --config electron-builde
 
 ```text
 ComfyPilot/
-├── package.json                 # v0.2.6 · MIT · ThzxxArt
+├── package.json                 # v0.2.7 · MIT · ThzxxArt
 ├── electron.vite.config.ts
 ├── electron-builder.yml         # Win NSIS（已发布）；macOS/Linux 目标存在但未验证
 ├── vitest.config.ts             # 全量运行时覆盖率门禁
@@ -430,6 +439,14 @@ ComfyPilot/
 
 ## 🗓️ 版本与变更
 
+### 0.2.7 · ComfyUI 0.50 对齐与数据边界收口
+
+- **上游 0.50 对齐**：统一 ComfyUI REST 到 `/api` 前缀；启动参数支持 `--max-concurrent-workflows`、双阈值 `--cache-ram` 与 `--flag=value` 校验；消费 `server_boot_id`；ComfyUI-Manager 升级到 4.7；3D splat 输出（`.spz/.splat/.ksplat`）入库分类。
+- **注意力加速扩展**：新增 Comfy Kitchen（`--use-ck-attention`）状态、开关与真实 INT8 attention 自检；修复“已安装但 import 失败被当作未安装”，`envProbe` 不再截断包列表。
+- **数据/安全边界**：环境迁移归档失败不再删除原 venv；更新 journal/pins/provenance 按实例隔离，stable↔nightly 切换与失败回滚恢复元数据；备份恢复拒绝恶意模型路径/裸命令 pythonPath/注入 API key；zip 使用 staging 解包；下载 416/206 未校验不提升 `.part`；路径 capability 拒绝符号链接逃逸。
+- **实例/工作流真相**：信号退出正确判定；恢复日志解析、PrimitiveNode/对象 widgets 转换、工作流删除 containment、README 不泄露本机路径、subgraph 明确拒绝；节点安装门禁禁止 Registry/Manager 夹带任意仓库。
+- **UI/文案**：注意力开关与 profile 草稿同步、跨实例旧响应丢弃、更新终态释放运行态并按 batchId/runId 过滤旧事件；补齐 Doctor 动态文案与 Manager 4.7 双语说明。
+
 ### 0.2.6 · 注意力加速可管理
 
 - **实例详情新卡片**：「注意力加速」集中展示 SageAttention / xFormers 的安装状态、版本、兼容性和启动开关。
@@ -460,7 +477,8 @@ ComfyPilot/
 
 | 版本              | 主题                                                                                         |
 | ----------------- | -------------------------------------------------------------------------------------------- |
-| **0.2.6**         | 注意力加速卡片、SageAttention 2.2 升级、xFormers 管理、真实自检、启动后端开关                |
+| **0.2.7**         | ComfyUI 0.50 / Manager 4.7 对齐、环境/更新/备份/压缩包/下载边界收口、工作流与信号真相        |
+| **0.2.6**         | 注意力加速卡片、SageAttention 2.2 升级、Comfy Kitchen/xFormers 管理、真实自检、启动后端开关  |
 | **0.2.5**         | 健康看门狗、锁屏救援、有效路径解析、Manager v4.4、stable 更新、torch 矩阵、安全边界、资产 P0 |
 | **0.2.4**         | 启动诊断、日志真实性、可选依赖归因、uv Python 归属、Impact Pack 配置修复                     |
 | **0.2.3**         | 全量代码/功能/逻辑/视觉审查修复；IPC 运行时契约全量对齐；覆盖率分母改为全部运行时代码        |

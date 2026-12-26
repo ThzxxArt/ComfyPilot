@@ -41,7 +41,7 @@ export class ComfyApiClient {
   async systemStats(): Promise<Record<string, unknown> | null> {
     try {
       const res = await proxyFetch(
-        this.url('/system_stats'),
+        this.url('/api/system_stats'),
         this.authInit({ signal: AbortSignal.timeout(1500) })
       )
       if (!res.ok) return null
@@ -55,7 +55,7 @@ export class ComfyApiClient {
   async queueState(): Promise<{ running: string[]; pending: string[] }> {
     try {
       const res = await proxyFetch(
-        this.url('/queue'),
+        this.url('/api/queue'),
         this.authInit({ signal: AbortSignal.timeout(4000) })
       )
       if (!res.ok) return { running: [], pending: [] }
@@ -94,7 +94,7 @@ export class ComfyApiClient {
         }
       }
       const res = await proxyFetch(
-        this.url('/prompt'),
+        this.url('/api/prompt'),
         this.authInit({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -139,7 +139,7 @@ export class ComfyApiClient {
     if (!promptId) return null
     try {
       const res = await proxyFetch(
-        this.url(`/history/${encodeURIComponent(promptId)}`),
+        this.url(`/api/history/${encodeURIComponent(promptId)}`),
         this.authInit({ signal: AbortSignal.timeout(3000) })
       )
       if (!res.ok) return null
@@ -213,7 +213,7 @@ export class ComfyApiClient {
   > {
     try {
       const res = await proxyFetch(
-        this.url('/history?max_items=' + limit),
+        this.url('/api/history?max_items=' + limit),
         this.authInit({ signal: AbortSignal.timeout(5000) })
       )
       if (!res.ok) return []
@@ -229,7 +229,7 @@ export class ComfyApiClient {
     if (!promptIds.length) return true
     try {
       const res = await proxyFetch(
-        this.url('/queue'),
+        this.url('/api/queue'),
         this.authInit({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -250,7 +250,7 @@ export class ComfyApiClient {
   async clearQueue(): Promise<boolean> {
     try {
       const res = await proxyFetch(
-        this.url('/queue'),
+        this.url('/api/queue'),
         this.authInit({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -271,7 +271,7 @@ export class ComfyApiClient {
   async interrupt(promptId?: string, timeoutMs = 3000): Promise<boolean> {
     try {
       const res = await proxyFetch(
-        this.url('/interrupt'),
+        this.url('/api/interrupt'),
         this.authInit({
           method: 'POST',
           headers: promptId ? { 'Content-Type': 'application/json' } : undefined,
@@ -338,7 +338,7 @@ export class ComfyApiClient {
   async defaultWorkflow(): Promise<Record<string, unknown> | null> {
     try {
       const res = await proxyFetch(
-        this.url('/default_workflow'),
+        this.url('/api/default_workflow'),
         this.authInit({ signal: AbortSignal.timeout(5000) })
       )
       if (!res.ok) return null
@@ -360,7 +360,7 @@ export class ComfyApiClient {
   async freeMemory(): Promise<boolean> {
     try {
       const res = await proxyFetch(
-        this.url('/free'),
+        this.url('/api/free'),
         this.authInit({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

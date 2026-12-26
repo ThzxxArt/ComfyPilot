@@ -275,11 +275,23 @@ export interface MarkerEnv {
   osName?: string
 }
 
+function pythonVersionStrings(env: MarkerEnv): { full: string; short: string } {
+  const raw = String(env.pythonVersion || '3.13.18')
+    .trim()
+    .replace(/^Python\s+/i, '')
+  const full = raw || '3.13.18'
+  const m = full.match(/(\d+)\.(\d+)/)
+  return { full, short: m ? `${m[1]}.${m[2]}` : full }
+}
+
 function markerValue(name: string, env: MarkerEnv): string | null {
   switch (name) {
     case 'python_version':
+      // PEP 508: python_version is MAJOR.MINOR (`3.13`), not the full patch
+      // version. Returning 3.13.18 made `python_version == "3.13"` false.
+      return pythonVersionStrings(env).short
     case 'python_full_version':
-      return env.pythonVersion || '3.13.18'
+      return pythonVersionStrings(env).full
     case 'sys_platform':
       return (
         env.sysPlatform ||
@@ -306,43 +318,94 @@ function markerValue(name: string, env: MarkerEnv): string | null {
   }
 }
 
-/**
- * Evaluate a PEP 508 environment marker. Returns null when the marker uses a
- * variable/operator this lightweight evaluator does not understand — callers
- * must treat null as "unknown", never as "missing".
- */
-export function evaluateMarker(marker: string, env: MarkerEnv = {}): boolean | null {
-  const text = String(marker || '').trim()
-  if (!text) return true
-  // Split only on top-level and/or (markers here are flat; parentheses are
-  // handled by the conservative unknown fallback below).
-  const parts = text.split(/\s+(and|or)\s+/i)
-  if (parts.length > 1) {
-    let result: boolean | null = evaluateMarker(parts[0], env)
-    for (let i = 1; i < parts.length; i += 2) {
-      const op = parts[i].toLowerCase()
-      const rhs = evaluateMarker(parts[i + 1], env)
-      if (op === 'and') {
-        if (result === false || rhs === false) result = false
-        else if (result === null || rhs === null) result = null
-        else result = true
-      } else {
-        if (result === true || rhs === true) result = true
-        else if (result === null || rhs === null) result = null
-        else result = false
-      }
+type MarkerToken =
+  | { kind: 'lparen' | 'rparen' }
+  | { kind: 'string'; value: string }
+  | { kind: 'ident'; value: string }
+  | { kind: 'op'; value: string }
+
+function tokenizeMarker(text: string): MarkerToken[] | null {
+  const tokens: MarkerToken[] = []
+  let i = 0
+  while (i < text.length) {
+    const ch = text[i]
+    if (/\s/.test(ch)) {
+      i++
+      continue
     }
-    return result
+    if (ch === '(' || ch === ')') {
+      tokens.push({ kind: ch === '(' ? 'lparen' : 'rparen' })
+      i++
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch
+      let value = ''
+      i++
+      let closed = false
+      while (i < text.length) {
+        const c = text[i]
+        if (c === '\\' && i + 1 < text.length) {
+          value += text[i + 1]
+          i += 2
+          continue
+        }
+        if (c === quote) {
+          closed = true
+          i++
+          break
+        }
+        value += c
+        i++
+      }
+      if (!closed) return null
+      tokens.push({ kind: 'string', value })
+      continue
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i
+      i++
+      while (i < text.length && /[A-Za-z0-9_]/.test(text[i])) i++
+      tokens.push({ kind: 'ident', value: text.slice(start, i) })
+      continue
+    }
+    const three = text.slice(i, i + 3)
+    if (three === '===') {
+      tokens.push({ kind: 'op', value: three })
+      i += 3
+      continue
+    }
+    const two = text.slice(i, i + 2)
+    if (['==', '!=', '<=', '>=', '~='].includes(two)) {
+      tokens.push({ kind: 'op', value: two })
+      i += 2
+      continue
+    }
+    if (ch === '<' || ch === '>') {
+      tokens.push({ kind: 'op', value: ch })
+      i++
+      continue
+    }
+    return null
   }
-  const m = text.match(
-    /^([a-zA-Z_][a-zA-Z0-9_]*)\s*(===|==|!=|<=|>=|<|>|~=|not\s+in|in)\s*["']([^"']*)["']$/
-  )
-  if (!m) return null
-  const name = m[1].toLowerCase()
+  return tokens
+}
+
+function andMarker(a: boolean | null, b: boolean | null): boolean | null {
+  if (a === false || b === false) return false
+  if (a === null || b === null) return null
+  return true
+}
+
+function orMarker(a: boolean | null, b: boolean | null): boolean | null {
+  if (a === true || b === true) return true
+  if (a === null || b === null) return null
+  return false
+}
+
+function compareMarker(name: string, op: string, want: string, env: MarkerEnv): boolean | null {
   const value = markerValue(name, env)
   if (value === null) return null
-  const op = m[2].replace(/\s+/g, ' ').toLowerCase()
-  const want = m[3]
   if (op === 'in') return value.includes(want)
   if (op === 'not in') return !value.includes(want)
   // Platform/os markers are opaque strings, not PEP 440 versions. Comparing
@@ -370,6 +433,135 @@ export function evaluateMarker(marker: string, env: MarkerEnv = {}): boolean | n
     return value === prefix || value.startsWith(prefix + '.')
   }
   return null
+}
+
+/**
+ * Recursive-descent evaluator with PEP 508 precedence:
+ *   or  <  and  <  unary not  <  comparison  <  parentheses
+ * Three-valued logic: `false and unknown = false`, `true or unknown = true`,
+ * everything else involving an unknown operand stays `null`.
+ */
+class MarkerParser {
+  private pos = 0
+  invalid = false
+
+  constructor(
+    private readonly tokens: MarkerToken[],
+    private readonly env: MarkerEnv
+  ) {}
+
+  parse(): boolean | null {
+    const result = this.parseOr()
+    if (this.invalid || this.pos !== this.tokens.length) return null
+    return result
+  }
+
+  private peek(): MarkerToken | undefined {
+    return this.tokens[this.pos]
+  }
+
+  private isKind(kind: MarkerToken['kind']): boolean {
+    return this.peek()?.kind === kind
+  }
+
+  private isWord(word: string): boolean {
+    const t = this.peek()
+    return t?.kind === 'ident' && t.value.toLowerCase() === word
+  }
+
+  private parseOr(): boolean | null {
+    let left = this.parseAnd()
+    if (this.invalid) return null
+    while (this.isWord('or')) {
+      this.pos++
+      const right = this.parseAnd()
+      if (this.invalid) return null
+      left = orMarker(left, right)
+    }
+    return left
+  }
+
+  private parseAnd(): boolean | null {
+    let left = this.parseUnary()
+    if (this.invalid) return null
+    while (this.isWord('and')) {
+      this.pos++
+      const right = this.parseUnary()
+      if (this.invalid) return null
+      left = andMarker(left, right)
+    }
+    return left
+  }
+
+  private parseUnary(): boolean | null {
+    if (this.isWord('not')) {
+      this.pos++
+      const v = this.parseUnary()
+      if (this.invalid) return null
+      return v === null ? null : !v
+    }
+    if (this.isKind('lparen')) {
+      this.pos++
+      const v = this.parseOr()
+      if (this.invalid) return null
+      if (!this.isKind('rparen')) {
+        this.invalid = true
+        return null
+      }
+      this.pos++
+      return v
+    }
+    return this.parseComparison()
+  }
+
+  private parseComparison(): boolean | null {
+    const varTok = this.peek()
+    if (!varTok || varTok.kind !== 'ident') {
+      this.invalid = true
+      return null
+    }
+    this.pos++
+    const name = varTok.value.toLowerCase()
+    const tok = this.peek()
+    let op: string | null = null
+    if (tok && tok.kind === 'op') {
+      op = tok.value
+      this.pos++
+    } else if (tok && tok.kind === 'ident' && tok.value.toLowerCase() === 'in') {
+      op = 'in'
+      this.pos++
+    } else if (tok && tok.kind === 'ident' && tok.value.toLowerCase() === 'not') {
+      const next = this.tokens[this.pos + 1]
+      if (next && next.kind === 'ident' && next.value.toLowerCase() === 'in') {
+        op = 'not in'
+        this.pos += 2
+      }
+    }
+    if (!op) {
+      this.invalid = true
+      return null
+    }
+    const valueTok = this.peek()
+    if (!valueTok || valueTok.kind !== 'string') {
+      this.invalid = true
+      return null
+    }
+    this.pos++
+    return compareMarker(name, op, valueTok.value, this.env)
+  }
+}
+
+/**
+ * Evaluate a PEP 508 environment marker. Returns null when the marker uses a
+ * variable/operator this lightweight evaluator does not understand — callers
+ * must treat null as "unknown", never as "missing".
+ */
+export function evaluateMarker(marker: string, env: MarkerEnv = {}): boolean | null {
+  const text = String(marker || '').trim()
+  if (!text) return true
+  const tokens = tokenizeMarker(text)
+  if (!tokens || !tokens.length) return null
+  return new MarkerParser(tokens, env).parse()
 }
 
 function satisfiesClause(installed: string, op: string, want: string): boolean {

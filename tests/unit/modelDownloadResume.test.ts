@@ -7,7 +7,15 @@
  * drive the real ModelService against a scripted fetch.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from 'fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  existsSync
+} from 'fs'
 import { createHash } from 'crypto'
 import { join } from 'path'
 import { tmpdir } from 'os'
@@ -868,5 +876,316 @@ describe('download edge branches', () => {
       throw new Error('offline')
     }
     expect(await svc.verifyDownload(task)).toBe(true)
+  })
+})
+
+describe('download integrity hardening (0.2.7)', () => {
+  let root = ''
+  let dest = ''
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'cp-resume-027-'))
+    dest = join(root, 'x.safetensors')
+    h.roots = [root]
+    h.downloads = []
+    h.fetchCalls = []
+    h.handler = null
+    h.abortReject = null
+    h.settings = {
+      useAria2: false,
+      aria2Path: '',
+      hfEndpoint: '',
+      civitaiEndpoint: '',
+      proxy: { enabled: false }
+    }
+    h.bypass = true
+    h.aria2Available = false
+    h.aria2Impl = null
+  })
+
+  afterEach(() => {
+    if (root) rmSync(root, { recursive: true, force: true })
+  })
+
+  it('does not promote a 416 partial without hash or size proof; retries clean once', async () => {
+    const svc = await makeService()
+    writeFileSync(dest, 'bad')
+    const task = seedTask(svc, dest, 0)
+    let calls = 0
+    h.handler = (url) => {
+      if (url.endsWith('.sha256')) return new Response('', { status: 404 })
+      calls += 1
+      if (calls === 1) return new Response('', { status: 416 })
+      return streamResponse(Buffer.from('good'), {
+        status: 200,
+        headers: { 'content-length': '4' }
+      })
+    }
+    await svc.resumeDownload(task.id)
+    expect(task.status, task.error).toBe('done')
+    expect(readFileSync(dest, 'utf-8')).toBe('good')
+    expect(calls).toBe(2)
+    expect(task.verified).toBe('length')
+  })
+
+  it('promotes a 416 partial when expectedSha256 matches', async () => {
+    const svc = await makeService()
+    writeFileSync(dest, 'good')
+    const task = seedTask(svc, dest, 0)
+    task.expectedSha256 = createHash('sha256').update('good').digest('hex')
+    h.handler = () => new Response('', { status: 416 })
+    await svc.resumeDownload(task.id)
+    expect(task.status, task.error).toBe('done')
+    expect(task.verified).toBe('sha256')
+    expect(readFileSync(dest, 'utf-8')).toBe('good')
+  })
+
+  it('promotes a 416 partial when a known total size matches', async () => {
+    const svc = await makeService()
+    writeFileSync(dest, 'good')
+    const task = seedTask(svc, dest, 4)
+    h.handler = () => new Response('', { status: 416, headers: { 'content-range': 'bytes */4' } })
+    await svc.resumeDownload(task.id)
+    expect(task.status, task.error).toBe('done')
+    expect(task.verified).toBe('length')
+    expect(readFileSync(dest, 'utf-8')).toBe('good')
+  })
+
+  it('rejects a 416 partial whose size does not match the known total', async () => {
+    const svc = await makeService()
+    writeFileSync(dest, 'bad')
+    const task = seedTask(svc, dest, 4)
+    let calls = 0
+    h.handler = (url) => {
+      if (url.endsWith('.sha256')) return new Response('', { status: 404 })
+      calls += 1
+      if (calls === 1) {
+        return new Response('', { status: 416, headers: { 'content-range': 'bytes */4' } })
+      }
+      return streamResponse(Buffer.from('good'), {
+        status: 200,
+        headers: { 'content-length': '4' }
+      })
+    }
+    await svc.resumeDownload(task.id)
+    expect(task.status, task.error).toBe('done')
+    expect(readFileSync(dest, 'utf-8')).toBe('good')
+    expect(calls).toBe(2)
+  })
+
+  it('rejects a 416 partial whose expectedSha256 does not match and retries clean', async () => {
+    const svc = await makeService()
+    writeFileSync(dest, 'bad')
+    const task = seedTask(svc, dest, 0)
+    task.expectedSha256 = createHash('sha256').update('good').digest('hex')
+    let calls = 0
+    h.handler = (url) => {
+      if (url.endsWith('.sha256')) return new Response('', { status: 404 })
+      calls += 1
+      if (calls === 1) return new Response('', { status: 416 })
+      return streamResponse(Buffer.from('good'), {
+        status: 200,
+        headers: { 'content-length': '4' }
+      })
+    }
+    await svc.resumeDownload(task.id)
+    expect(task.status, task.error).toBe('done')
+    expect(task.verified).toBe('sha256')
+    expect(readFileSync(dest, 'utf-8')).toBe('good')
+    expect(calls).toBe(2)
+  })
+
+  it('limits 416 clean retries to one and fails instead of recursing forever', async () => {
+    const svc = await makeService()
+    writeFileSync(dest, 'bad')
+    const task = seedTask(svc, dest, 0)
+    task.status = 'queued'
+    let calls = 0
+    h.handler = () => {
+      calls += 1
+      return new Response('', { status: 416 })
+    }
+    await (svc as any).runDownload(task, true)
+    expect(task.status).toBe('error')
+    expect(calls).toBe(2)
+  })
+
+  it('rejects a windowed 206 that does not reach EOF and retries clean', async () => {
+    const svc = await makeService()
+    writeFileSync(dest, 'ABCD')
+    const task = seedTask(svc, dest, 10)
+    let calls = 0
+    h.handler = (url) => {
+      if (url.endsWith('.sha256')) return new Response('', { status: 404 })
+      calls += 1
+      if (calls === 1) {
+        return streamResponse(Buffer.from('EFGH'), {
+          status: 206,
+          headers: { 'content-range': 'bytes 4-7/10', 'content-length': '4' }
+        })
+      }
+      return streamResponse(Buffer.from('ABCDEFGHIJ'), {
+        status: 200,
+        headers: { 'content-length': '10' }
+      })
+    }
+    await svc.resumeDownload(task.id)
+    expect(task.status, task.error).toBe('done')
+    expect(readFileSync(dest, 'utf-8')).toBe('ABCDEFGHIJ')
+    expect(calls).toBe(2)
+  })
+
+  it('rejects a windowed 206 even when no partial exists', async () => {
+    const svc = await makeService()
+    const task = seedTask(svc, dest, 0)
+    task.status = 'queued'
+    let calls = 0
+    h.handler = (url) => {
+      if (url.endsWith('.sha256')) return new Response('', { status: 404 })
+      calls += 1
+      if (calls === 1) {
+        return streamResponse(Buffer.from('ABCD'), {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-3/10', 'content-length': '4' }
+        })
+      }
+      return streamResponse(Buffer.from('ABCDEFGHIJ'), {
+        status: 200,
+        headers: { 'content-length': '10' }
+      })
+    }
+    await (svc as any).runDownload(task, false)
+    expect(task.status, task.error).toBe('done')
+    expect(readFileSync(dest, 'utf-8')).toBe('ABCDEFGHIJ')
+    expect(calls).toBe(2)
+  })
+
+  it('pause aborts the controller installed by a recursive clean retry', async () => {
+    const svc = await makeService()
+    writeFileSync(dest, 'ABCD')
+    const task = seedTask(svc, dest, 10)
+    let calls = 0
+    let secondStarted: () => void = () => undefined
+    const started = new Promise<void>((resolve) => {
+      secondStarted = resolve
+    })
+    h.handler = (url) => {
+      if (url.endsWith('.sha256')) return new Response('', { status: 404 })
+      calls += 1
+      if (calls === 1) {
+        return streamResponse(Buffer.from('XXXX'), {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-3/10', 'content-length': '4' }
+        })
+      }
+      secondStarted()
+      return new Promise<Response>((_resolve, reject) => {
+        h.abortReject = reject
+      }) as unknown as Response
+    }
+    const running = svc.resumeDownload(task.id)
+    await started
+    const paused = svc.pauseDownload(task.id)
+    expect(paused.status).toBe('paused')
+    await running
+    expect(task.status).toBe('paused')
+    expect(calls).toBe(2)
+    expect((svc as any).abortControllers.has(task.id)).toBe(false)
+  })
+
+  it('cancel aborts the controller installed by a recursive clean retry', async () => {
+    const svc = await makeService()
+    writeFileSync(dest, 'ABCD')
+    const task = seedTask(svc, dest, 10)
+    let calls = 0
+    let secondStarted: () => void = () => undefined
+    const started = new Promise<void>((resolve) => {
+      secondStarted = resolve
+    })
+    h.handler = (url) => {
+      if (url.endsWith('.sha256')) return new Response('', { status: 404 })
+      calls += 1
+      if (calls === 1) {
+        return streamResponse(Buffer.from('XXXX'), {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-3/10', 'content-length': '4' }
+        })
+      }
+      secondStarted()
+      return new Promise<Response>((_resolve, reject) => {
+        h.abortReject = reject
+      }) as unknown as Response
+    }
+    const running = svc.resumeDownload(task.id)
+    await started
+    expect(svc.cancelDownload(task.id)).toBe(true)
+    await running
+    expect(task.status).toBe('cancelled')
+    expect(calls).toBe(2)
+    expect((svc as any).abortControllers.has(task.id)).toBe(false)
+    expect(existsSync(`${dest}.part`)).toBe(false)
+  })
+
+  it('surfaces write stream errors instead of crashing', async () => {
+    const svc = await makeService()
+    mkdirSync(`${dest}.part`, { recursive: true })
+    const task = seedTask(svc, dest, 4)
+    task.status = 'queued'
+    h.handler = (url) => {
+      if (url.endsWith('.sha256')) return new Response('', { status: 404 })
+      return streamResponse(Buffer.from('good'), {
+        status: 200,
+        headers: { 'content-length': '4' }
+      })
+    }
+    await (svc as any).runDownload(task, false)
+    expect(task.status).toBe('error')
+    expect(task.error).toMatch(/EISDIR|EACCES|EPERM|directory/i)
+  })
+
+  it('clears stale error, finishedAt and verified state when a retry succeeds', async () => {
+    const svc = await makeService()
+    const task = seedTask(svc, dest, 4)
+    task.error = 'old failure'
+    task.finishedAt = 123
+    task.verified = 'failed'
+    h.handler = (url) => {
+      if (url.endsWith('.sha256')) return new Response('', { status: 404 })
+      return streamResponse(Buffer.from('good'), {
+        status: 200,
+        headers: { 'content-length': '4' }
+      })
+    }
+    await svc.resumeDownload(task.id)
+    expect(task.status, task.error).toBe('done')
+    expect(task.error).toBeUndefined()
+    expect(task.verified).toBe('length')
+    expect(task.finishedAt).toBeGreaterThan(123)
+  })
+
+  it('does not claim length verification for unknown total and enforces known totals', async () => {
+    const svc = await makeService()
+    const file = join(root, 'verify.safetensors')
+    writeFileSync(file, 'abc')
+    const task: any = {
+      id: 'v-unknown',
+      url: 'https://example.test/verify.safetensors',
+      destPath: file,
+      fileName: 'verify.safetensors',
+      totalBytes: 0,
+      receivedBytes: 3,
+      status: 'running',
+      startedAt: Date.now()
+    }
+    h.handler = () => new Response('', { status: 404 })
+    expect(await svc.verifyDownload(task)).toBe(true)
+    expect(task.verified).not.toBe('length')
+    expect(task.verified).toBeUndefined()
+
+    writeFileSync(file, 'abc')
+    task.totalBytes = 5
+    expect(await svc.verifyDownload(task)).toBe(false)
+    expect(task.verified).toBe('failed')
+    expect(existsSync(file)).toBe(false)
   })
 })

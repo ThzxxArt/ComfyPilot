@@ -10,7 +10,7 @@ import type {
 } from '@shared/types'
 import {
   attentionOverview,
-  type AttentionPackageId,
+  type AttentionInstallableId,
   type AttentionPackageState,
   type AttentionPackageStatus
 } from '@shared/attention'
@@ -23,7 +23,7 @@ const props = withDefaults(
     selfTest: AttentionSelfTestResult | null
     probing?: boolean
     testing?: boolean
-    installing?: AttentionPackageId | ''
+    installing?: AttentionInstallableId | ''
     platform?: string
   }>(),
   { probing: false, testing: false, installing: '', platform: '' }
@@ -32,8 +32,9 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'probe'): void
   (e: 'self-test'): void
-  (e: 'install', id: AttentionPackageId): void
+  (e: 'install', id: AttentionInstallableId): void
   (e: 'toggle-sage', active: boolean): void
+  (e: 'toggle-ck', active: boolean): void
   (e: 'toggle-xformers', disabled: boolean): void
 }>()
 
@@ -44,6 +45,7 @@ const EVENTS = {
   selfTest: 'self-test',
   install: 'install',
   toggleSage: 'toggle-sage',
+  toggleCk: 'toggle-ck',
   toggleXformers: 'toggle-xformers'
 } as const
 
@@ -57,12 +59,16 @@ function requestSelfTest(): void {
   emit(EVENTS.selfTest)
 }
 
-function installPackage(id: AttentionPackageId): void {
+function installPackage(id: AttentionInstallableId): void {
   emit(EVENTS.install, id)
 }
 
 function toggleSage(active: boolean): void {
   emit(EVENTS.toggleSage, active)
+}
+
+function toggleCk(active: boolean): void {
+  emit(EVENTS.toggleCk, active)
 }
 
 function toggleXformers(disabled: boolean): void {
@@ -76,6 +82,20 @@ const overview = computed(() =>
     props.instance.extraArgs
   )
 )
+
+const BACKEND_KEYS: Record<string, string> = {
+  default: 'attention.backends.default',
+  split: 'attention.backends.split',
+  quad: 'attention.backends.quad',
+  pytorch: 'attention.backends.pytorch',
+  sage: 'attention.backends.sage',
+  flash: 'attention.backends.flash',
+  ck: 'attention.backends.ck'
+}
+
+function backendText(): string {
+  return t(BACKEND_KEYS[overview.value.backend] || 'attention.backends.default')
+}
 
 const STATUS_KEYS: Record<AttentionPackageStatus, string> = {
   unknown: 'attention.status.unknown',
@@ -104,6 +124,10 @@ function installLabel(state: AttentionPackageState): string {
 
 function canToggleSage(): boolean {
   return overview.value.sageattention.status === 'installed' || overview.value.sageActive
+}
+
+function canToggleCk(): boolean {
+  return overview.value.comfyKitchen.status === 'installed' || overview.value.ckActive
 }
 
 function canToggleXformers(): boolean {
@@ -145,6 +169,7 @@ function packageError(pkg: { ok: boolean; error?: string }): string {
         <span>Python {{ probe.pythonVersion || '—' }}</span>
         <span>torch {{ probe.torchVersion || '—' }}</span>
         <span v-if="probe.cudaVersion">CUDA {{ probe.cudaVersion }}</span>
+        <span>{{ t('attention.currentBackend', { backend: backendText() }) }}</span>
       </div>
 
       <div class="attention-row">
@@ -176,6 +201,27 @@ function packageError(pkg: { ok: boolean; error?: string }): string {
         </NSpace>
       </div>
       <div class="attention-hint">{{ t('attention.sageHint') }}</div>
+
+      <div class="attention-row">
+        <div class="attention-name">Comfy Kitchen</div>
+        <NTag size="small" round :type="tagType(overview.comfyKitchen)">
+          {{ statusText(overview.comfyKitchen) }}
+        </NTag>
+        <span class="attention-version mono">{{
+          overview.comfyKitchen.version || t('attention.noVersion')
+        }}</span>
+        <NSpace :size="6" class="attention-actions">
+          <label class="attention-switch">
+            <span>{{ t('attention.useCk') }}</span>
+            <NSwitch
+              :value="overview.ckActive"
+              :disabled="!canToggleCk()"
+              @update:value="toggleCk"
+            />
+          </label>
+        </NSpace>
+      </div>
+      <div class="attention-hint">{{ t('attention.ckHint') }}</div>
 
       <div class="attention-row">
         <div class="attention-name">xFormers</div>
@@ -226,6 +272,18 @@ function packageError(pkg: { ok: boolean; error?: string }): string {
           </span>
           <span v-if="!selfTest.sageattention.ok" class="attention-error">
             {{ packageError(selfTest.sageattention) }}
+          </span>
+        </div>
+        <div class="attention-selftest-row">
+          <span>Comfy Kitchen</span>
+          <NTag size="tiny" :type="selfTest.comfyKitchen.ok ? 'success' : 'error'">
+            {{ selfTest.comfyKitchen.ok ? t('attention.pass') : t('attention.fail') }}
+          </NTag>
+          <span v-if="selfTest.comfyKitchen.version" class="mono">
+            {{ selfTest.comfyKitchen.version }}
+          </span>
+          <span v-if="!selfTest.comfyKitchen.ok" class="attention-error">
+            {{ packageError(selfTest.comfyKitchen) }}
           </span>
         </div>
         <div class="attention-selftest-row">

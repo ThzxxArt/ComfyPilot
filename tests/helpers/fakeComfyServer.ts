@@ -14,6 +14,8 @@ export interface FakeComfyOptions {
 export interface FakeComfyServer {
   url: string
   port: number
+  /** Raw request URLs received (e.g. `/api/system_stats`) for prefix assertions. */
+  requests: string[]
   setMode(mode: FakeComfyMode): void
   setQueue(running: number, pending: number): void
   close(): Promise<void>
@@ -21,7 +23,7 @@ export interface FakeComfyServer {
 
 /**
  * Real HTTP fixture for health/monitor tests.
- * - normal: `/system_stats` + `/queue` return valid JSON
+ * - normal: `/api/system_stats` + `/api/queue` return valid JSON
  * - hang:   TCP accepted, request never answered (blocked event loop)
  * - slow:   answers after `slowMs`
  * - close:  socket destroyed without a response
@@ -31,8 +33,10 @@ export async function startFakeComfy(opts: FakeComfyOptions = {}): Promise<FakeC
   let running = opts.queueRunning ?? 0
   let pending = opts.queuePending ?? 0
   const openResponses = new Set<ServerResponse>()
+  const requests: string[] = []
 
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    requests.push(req.url || '')
     if (mode === 'close') {
       req.socket.destroy()
       return
@@ -42,7 +46,8 @@ export async function startFakeComfy(opts: FakeComfyOptions = {}): Promise<FakeC
       return
     }
     const write = (): void => {
-      if (req.url?.startsWith('/system_stats')) {
+      const path = (req.url || '').replace(/^\/api(?=\/)/, '')
+      if (path.startsWith('/system_stats')) {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(
           JSON.stringify({
@@ -52,7 +57,7 @@ export async function startFakeComfy(opts: FakeComfyOptions = {}): Promise<FakeC
         )
         return
       }
-      if (req.url?.startsWith('/queue')) {
+      if (path.startsWith('/queue')) {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(
           JSON.stringify({
@@ -62,7 +67,7 @@ export async function startFakeComfy(opts: FakeComfyOptions = {}): Promise<FakeC
         )
         return
       }
-      if (req.url?.startsWith('/features')) {
+      if (path.startsWith('/features')) {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ flags: {} }))
         return
@@ -80,6 +85,7 @@ export async function startFakeComfy(opts: FakeComfyOptions = {}): Promise<FakeC
   return {
     url: `http://127.0.0.1:${port}`,
     port,
+    requests,
     setMode(next) {
       mode = next
     },

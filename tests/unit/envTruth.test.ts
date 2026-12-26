@@ -5,7 +5,15 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'events'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 
@@ -186,6 +194,24 @@ describe('repairEnv truth (0.2.5 WP0)', () => {
       release()
     }
   })
+
+  it('does not leave repairAbort stuck after ENV_BUSY', async () => {
+    const release = acquireEnvLock('i1', 'node-install')
+    try {
+      await expect(envService.repairEnv({ instanceId: 'i1' })).rejects.toMatchObject({
+        code: 'ENV_BUSY'
+      })
+    } finally {
+      release()
+    }
+    expect(envService.isRepairing()).toBe(false)
+    // The next repair must actually run (here it reaches the 3.12 guard),
+    // not fail immediately with OP_IN_PROGRESS.
+    await expect(envService.repairEnv({ instanceId: 'i1' })).rejects.toMatchObject({
+      code: 'PYTHON_MIGRATION_REQUIRED'
+    })
+    expect(envService.isRepairing()).toBe(false)
+  })
 })
 
 describe('repairEnv edge branches', () => {
@@ -296,5 +322,27 @@ describe('repairEnv success branches', () => {
       /CUDA is still unavailable/
     )
     expect(envService.getRepairProgress()?.status).toBe('failed')
+  })
+
+  it('preserves existing env marker fields when repair rewrites it', async () => {
+    const marker = join(h.root, '.comfypilot-env.json')
+    writeFileSync(
+      marker,
+      JSON.stringify({
+        torchChannel: 'cu126',
+        comfyVersion: '0.50.0',
+        comfyZipSha256: 'deadbeef0123',
+        unknownField: { keep: true }
+      })
+    )
+    await envService.repairEnv({ instanceId: 'i1', torchChannel: 'cpu' })
+    const data = JSON.parse(readFileSync(marker, 'utf-8')) as Record<string, unknown>
+    expect(data.torchChannel).toBe('cu126')
+    expect(data.comfyVersion).toBe('0.50.0')
+    expect(data.comfyZipSha256).toBe('deadbeef0123')
+    expect(data.unknownField).toEqual({ keep: true })
+    expect(data.venvPath).toBe(venv)
+    expect(data.pythonVersion).toBe('3.13.5')
+    expect(typeof data.updatedAt).toBe('number')
   })
 })

@@ -47,7 +47,18 @@ export const AUDIO_EXT: readonly string[] = [
 ]
 
 /** 3D mesh/scene outputs (ComfyUI 0.40 standardizes .glb outputs). */
-export const MODEL3D_EXT: readonly string[] = ['.glb', '.gltf', '.obj', '.fbx', '.ply', '.stl']
+export const MODEL3D_EXT: readonly string[] = [
+  '.glb',
+  '.gltf',
+  '.obj',
+  '.fbx',
+  '.ply',
+  '.stl',
+  // 0.47+: Gaussian splat containers (SPZ v4 and common point-splat formats).
+  '.spz',
+  '.splat',
+  '.ksplat'
+]
 
 const IMAGE_WEB_SET = new Set(IMAGE_WEB_EXT)
 const IMAGE_RAW_SET = new Set(IMAGE_RAW_EXT)

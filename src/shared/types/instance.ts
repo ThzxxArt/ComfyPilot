@@ -83,9 +83,13 @@ export interface LaunchProfile {
   tempDirectory?: string
   /** --previews-directory: assets-system preview storage (ComfyUI 0.40+). */
   previewsDirectory?: string
-  // ---------- 0.2.5 WP6: current ComfyUI runtime flags ----------
-  /** --cache-ram (GB, zero to two values upstream; one value here). */
+  // ---------- 0.2.5/0.2.7: current ComfyUI runtime flags ----------
+  /** --cache-ram active threshold (GB); optional first value of the 0–2 values upstream. */
   cacheRam?: number
+  /** --cache-ram inactive/pin threshold (GB, second value; ComfyUI 0.48+). */
+  cacheRamInactive?: number
+  /** --max-concurrent-workflows N (ComfyUI 0.48+, integer >= 1). */
+  maxConcurrentWorkflows?: number
   /** --cuda-device: 'all' or comma-separated ids. */
   cudaDevice?: string
   /** --disable-dynamic-vram (0.39+ troubleshooting). */
@@ -275,6 +279,8 @@ export interface InstanceCapabilities {
   packages: Array<{ name: string; installed: string; required: string }>
   /** /features feature-flag map (shape tolerated). */
   features: Record<string, unknown>
+  /** /features server_boot_id (ComfyUI 0.47+); changes on every server start. */
+  bootId?: string
   /** /api/jobs answered a probe request (probed, not version-guessed). */
   jobsApi: boolean
   /** /api/assets answered a probe request (0.1.14; assets system, 0.40+). */

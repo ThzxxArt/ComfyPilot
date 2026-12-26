@@ -1,6 +1,14 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync
+} from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 
@@ -103,6 +111,113 @@ describe('ModelService extra branches', () => {
     expect((await svc.rename('a', 'renamed')).name).toBe('renamed')
     await expect(svc.tag('missing', ['x'])).rejects.toThrow(/not found/)
     expect((await svc.tag('a', ['x'])).tags).toEqual(['x'])
+  })
+
+  it('rejects destructive operations on untrusted, non-model or symlink-escaping records', async () => {
+    const svc = new ModelService()
+    const outside = join(root, 'outside.bin')
+    writeFileSync(outside, 'keep-outside')
+    const notes = join(modelsDir, 'notes.txt')
+    writeFileSync(notes, 'keep-notes')
+
+    // Outside every trusted root.
+    h.models = [model('evil-outside', { path: outside, fileName: 'outside.bin' })]
+    await expect(svc.remove('evil-outside', true)).rejects.toThrow(/Blocked/)
+    await expect(svc.move('evil-outside', destDir)).rejects.toThrow(/Blocked/)
+    expect(existsSync(outside)).toBe(true)
+    expect(h.deleted).not.toContain('evil-outside')
+
+    // Model extension required even inside a trusted root.
+    h.models = [model('evil-notes', { path: notes, fileName: 'notes.txt' })]
+    await expect(svc.remove('evil-notes', true)).rejects.toThrow(/non-model/)
+    await expect(svc.move('evil-notes', destDir)).rejects.toThrow(/non-model/)
+    expect(existsSync(notes)).toBe(true)
+
+    // File symlink inside the root pointing outside must be rejected.
+    const escapeLink = join(modelsDir, 'escape-link.safetensors')
+    let symlinksOk = true
+    try {
+      symlinkSync(outside, escapeLink, 'file')
+    } catch {
+      symlinksOk = false
+    }
+    if (symlinksOk) {
+      h.models = [model('evil-link', { path: escapeLink, fileName: 'escape-link.safetensors' })]
+      await expect(svc.remove('evil-link', true)).rejects.toThrow(/Blocked/)
+      await expect(svc.move('evil-link', destDir)).rejects.toThrow(/Blocked/)
+      expect(existsSync(escapeLink)).toBe(true)
+      expect(existsSync(outside)).toBe(true)
+    }
+
+    // Symlinked parent directory escaping the root must be rejected.
+    const outsideDir = join(root, 'outside-dir')
+    mkdirSync(outsideDir, { recursive: true })
+    const outsideModel = join(outsideDir, 'evil.safetensors')
+    writeFileSync(outsideModel, 'keep-outside-model')
+    const linkDir = join(modelsDir, 'link-dir')
+    try {
+      symlinkSync(outsideDir, linkDir, 'dir')
+    } catch {
+      symlinksOk = false
+    }
+    if (symlinksOk) {
+      const viaLink = join(linkDir, 'evil.safetensors')
+      h.models = [model('evil-parent', { path: viaLink, fileName: 'evil.safetensors' })]
+      await expect(svc.remove('evil-parent', true)).rejects.toThrow(/Blocked/)
+      await expect(svc.move('evil-parent', destDir)).rejects.toThrow(/Blocked/)
+      expect(existsSync(outsideModel)).toBe(true)
+    }
+
+    // A legitimate scanned model inside a trusted root still deletes.
+    const legit = join(modelsDir, 'legit-delete.safetensors')
+    writeFileSync(legit, 'legit')
+    h.models = [model('legit-delete')]
+    expect(await svc.remove('legit-delete', true)).toBe(true)
+    expect(existsSync(legit)).toBe(false)
+    expect(h.deleted).toContain('legit-delete')
+  })
+
+  it('rejects symlinked destination parents and allows missing children under real roots', async () => {
+    const svc = new ModelService()
+    const src = join(modelsDir, 'safe-src.safetensors')
+    writeFileSync(src, 'safe')
+    h.models = [model('safe-src')]
+
+    const outsideDest = join(root, 'outside-dest-2')
+    mkdirSync(outsideDest, { recursive: true })
+    const linkParent = join(modelsDir, 'link-parent')
+    let symlinksOk = true
+    try {
+      symlinkSync(outsideDest, linkParent, 'dir')
+    } catch {
+      symlinksOk = false
+    }
+    if (symlinksOk) {
+      await expect(svc.move('safe-src', join(linkParent, 'child'))).rejects.toThrow(/symlinked/)
+      expect(existsSync(join(outsideDest, 'child'))).toBe(false)
+      expect(existsSync(src)).toBe(true)
+      // Existing symlink destination itself is rejected too.
+      await expect(svc.move('safe-src', linkParent)).rejects.toThrow(/symlinked/)
+    }
+
+    // Even a symlink parent that points inside the root is rejected.
+    const insideDir = join(modelsDir, 'inside-dir')
+    mkdirSync(insideDir, { recursive: true })
+    const linkInside = join(modelsDir, 'link-inside')
+    try {
+      symlinkSync(insideDir, linkInside, 'dir')
+    } catch {
+      symlinksOk = false
+    }
+    if (symlinksOk) {
+      await expect(svc.move('safe-src', join(linkInside, 'child'))).rejects.toThrow(/symlinked/)
+    }
+
+    // A missing child under a real root is allowed.
+    const newSub = join(modelsDir, 'new-sub')
+    const moved = await svc.move('safe-src', newSub)
+    expect(moved.path).toBe(join(newSub, 'safe-src.safetensors'))
+    expect(existsSync(moved.path)).toBe(true)
   })
 
   it('walks hidden/symlinked entries and reads scan metadata variants', async () => {

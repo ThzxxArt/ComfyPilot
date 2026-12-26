@@ -23,6 +23,7 @@ import { capabilityService } from '../capabilities'
 import { readCliArgsFlags } from '../launchArgCatalog'
 import { pythonVersionText } from './python'
 import { probeVersion } from './runtime'
+import { isChildAlive } from './liveness'
 import {
   READY_EXTEND_MS,
   READY_POLL_MS,
@@ -149,7 +150,11 @@ export async function waitReady(
   }
   // 0.2.5 WP0: a stopped instance with no process will never become ready.
   // The old code still created a waiter and blocked for ~305s.
-  if (!rt.process && !ctx.startingIds.has(id) && rt.status !== 'starting') {
+  if (
+    (!rt.process || !isChildAlive(rt.process)) &&
+    !ctx.startingIds.has(id) &&
+    rt.status !== 'starting'
+  ) {
     return {
       ready: false,
       info: ctx.toInfo(rt),
@@ -200,7 +205,7 @@ function settleReadyWaiters(ctx: InstanceServiceContext, rt: RuntimeEntry, error
   }
 }
 
-/** Poll /system_stats until ComfyUI answers or the process dies. */
+/** Poll /api/system_stats until ComfyUI answers or the process dies. */
 function beginReadyProbe(ctx: InstanceServiceContext, rt: RuntimeEntry, gen: number): void {
   if (rt.readyPollTimer) {
     clearInterval(rt.readyPollTimer)
@@ -218,7 +223,7 @@ function beginReadyProbe(ctx: InstanceServiceContext, rt: RuntimeEntry, gen: num
       }
       return
     }
-    if (!rt.process || rt.process.exitCode !== null) {
+    if (!rt.process || !isChildAlive(rt.process)) {
       // Process vanished without going through exit() — stop polling.
       if (rt.readyPollTimer) {
         clearInterval(rt.readyPollTimer)
@@ -227,7 +232,7 @@ function beginReadyProbe(ctx: InstanceServiceContext, rt: RuntimeEntry, gen: num
       return
     }
     try {
-      const res = await fetch(`${base}/system_stats`, { signal: AbortSignal.timeout(1200) })
+      const res = await fetch(`${base}/api/system_stats`, { signal: AbortSignal.timeout(1200) })
       if (res.ok) {
         const data = (await res.json().catch(() => null)) as {
           system?: unknown
@@ -258,7 +263,7 @@ function beginReadyProbe(ctx: InstanceServiceContext, rt: RuntimeEntry, gen: num
       if (rt.generation !== gen) return
       // Process still alive → give it one more window. Cold start with
       // plugins routinely exceeds 45s before the HTTP port binds.
-      const stillAlive = rt.process && rt.process.exitCode === null
+      const stillAlive = rt.process && isChildAlive(rt.process)
       if (stillAlive && !extended) {
         extended = true
         deadline = now + READY_EXTEND_MS
@@ -281,14 +286,14 @@ function beginReadyProbe(ctx: InstanceServiceContext, rt: RuntimeEntry, gen: num
       // — the next launch would race the old process for the port. Kill the
       // tree we started and drop the handle only once it is gone.
       const stuck = rt.process
-      if (stuck && stuck.exitCode === null) {
+      if (stuck && isChildAlive(stuck)) {
         ctx.pushLog(rt, 'warn', 'Ready timeout — terminating the unresponsive process tree')
         // Mark the kill as ours so the exit handler does not report a crash
         // toast; the timeout reason stays visible instead.
         rt.intentionalStop = true
         void killProcessTree(stuck, { timeoutMs: 5000 }).then(() => {
           if (rt.process === stuck) rt.process = undefined
-          if (stuck.exitCode !== null) forgetPid(rt.config.id)
+          if (!isChildAlive(stuck)) forgetPid(rt.config.id)
           if (rt.status === 'stopped') rt.status = 'error'
           rt.intentionalStop = false
         })
@@ -326,6 +331,20 @@ export async function start(
   ctx.startingIds.add(id)
   try {
     return await startInner(ctx, id, opts)
+  } catch (err) {
+    // 0.2.7 WP4: an early start rejection (e.g. launch-arg validation before
+    // spawn) must not leave the runtime stuck on `starting` or waitReady
+    // callers parked until their timeout.
+    const rt = ctx.runtimes.get(id)
+    if (rt && rt.status !== 'stopped' && (rt.status === 'starting' || rt.readyWaiters.length)) {
+      const message = err instanceof Error ? err.message : String(err)
+      const changed = rt.status !== 'error' || rt.lastError !== message
+      rt.status = 'error'
+      rt.lastError = message
+      clearReadyProbe(ctx, rt, message)
+      if (changed) ctx.emitStatus(rt)
+    }
+    throw err
   } finally {
     ctx.startingIds.delete(id)
   }
@@ -363,7 +382,7 @@ async function startInner(
   // doing it at the generation bump (after the port probe) swallowed a stop()
   // that arrived while the very first checkPort was in flight.
   rt.cancelRequested = false
-  if (rt.process && rt.process.exitCode === null) {
+  if (rt.process && isChildAlive(rt.process)) {
     if (rt.ready) return ctx.toInfo(rt)
     // Process is up but not ready yet — wait for the existing probe.
     const waited = await ctx.waitReady(id)
@@ -403,7 +422,7 @@ async function startInner(
     // Port may be occupied by a ComfyUI we can adopt (already running).
     const base = effective.url
     try {
-      const res = await fetch(`${base}/system_stats`, { signal: AbortSignal.timeout(1500) })
+      const res = await fetch(`${base}/api/system_stats`, { signal: AbortSignal.timeout(1500) })
       if (res.ok) {
         // 0.1.18 (WP3 / L5): prove the process is OURS before adopting it.
         // Any ComfyUI answering on the port used to be treated as this
@@ -1043,7 +1062,7 @@ async function terminateChild(
   graceMs = 3000
 ): Promise<boolean> {
   if (!child) return true
-  if (child.exitCode !== null) return true
+  if (!isChildAlive(child)) return true
 
   // 0.1.18 (WP3): the default is now a real tree kill. The old "graceful"
   // path always waited the full 3 s on Windows because `taskkill /T` (no /F)
@@ -1056,7 +1075,7 @@ async function terminateChild(
   }
   if (mode === 'fast') {
     const prefix = new Promise<boolean>((resolve) => {
-      if (child.exitCode !== null) return resolve(true)
+      if (!isChildAlive(child)) return resolve(true)
       let done = false
       const finish = (v: boolean): void => {
         if (done) return
@@ -1067,10 +1086,9 @@ async function terminateChild(
       setTimeout(() => finish(false), 1500)
     })
     await killProcessTree(child, { timeoutMs: 5000 })
-    // `Promise.resolve(child.exitCode !== null)` settled immediately, so the
-    // exit watcher was dead code and a successful kill was reported as
-    // "still running" (breaking update/rollback right after a stop).
-    if (child.exitCode !== null) return true
+    // An already-exited (or signal-killed) child must not wait out the exit
+    // watcher and be reported as "still running".
+    if (!isChildAlive(child)) return true
     return prefix
   }
 
@@ -1106,14 +1124,14 @@ async function terminateChild(
     }).catch(() => undefined)
   } else {
     try {
-      if (child.exitCode === null) child.kill('SIGKILL')
+      if (isChildAlive(child)) child.kill('SIGKILL')
     } catch {
       /* already gone */
     }
   }
   return Promise.race([
     exited,
-    new Promise<boolean>((resolve) => setTimeout(() => resolve(child.exitCode !== null), 1500))
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(!isChildAlive(child)), 1500))
   ])
 }
 
@@ -1151,7 +1169,7 @@ export async function stopAll(ctx: InstanceServiceContext): Promise<InstanceActi
     // 0.1.17 (WP3): "starting" counts, even before the status flips — a start
     // that is still in its port probe has no process yet but is in flight.
     const live =
-      Boolean(rt.process) ||
+      Boolean(rt.process && isChildAlive(rt.process)) ||
       rt.status === 'running' ||
       rt.status === 'starting' ||
       ctx.startingIds.has(rt.config.id)
@@ -1335,8 +1353,9 @@ export async function forceKill(
   if (child) {
     await killProcessTree(child, { timeoutMs: 5000 })
     // killProcessTree is bounded. A process that ignored SIGKILL/taskkill is
-    // still running; reporting a plain "stopped" would be a lie.
-    exited = child.exitCode !== null
+    // still running; reporting a plain "stopped" would be a lie. A
+    // signal-killed child has exitCode null but signalCode set.
+    exited = !isChildAlive(child)
   } else if (pid && wasManaged) {
     // Only kill PID if we spawned it and no longer own a live child handle.
     exited = await killPidTree(pid)
@@ -1387,7 +1406,7 @@ export function killAllNow(ctx: InstanceServiceContext): void {
     rt.status = 'stopped'
     tasks.push(
       killProcessTree(child, { timeoutMs: 5000 }).then(() => {
-        if (child.exitCode !== null) forgetPid(id)
+        if (!isChildAlive(child)) forgetPid(id)
       })
     )
   }

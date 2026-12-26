@@ -42,7 +42,8 @@ const SAMPLE = JSON.stringify({
   cudaVersion: '13.0',
   cudaAvailable: true,
   sageattention: { installed: true, version: '2.2.0', ok: true },
-  xformers: { installed: false, version: '', ok: false, error: 'missing' }
+  xformers: { installed: false, version: '', ok: false, error: 'missing' },
+  comfyKitchen: { installed: true, version: '0.2.45', ok: true }
 })
 
 describe('instance attention self-test (0.2.6)', () => {

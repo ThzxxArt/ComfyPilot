@@ -186,7 +186,7 @@ export class CapabilityService {
     const baseUrl = instanceBaseUrl(cfg)
     const hit = this.objectInfoCache.get(instanceId)
     if (hit && Date.now() - hit.at < OBJECT_INFO_TTL_MS) return hit
-    const data = await fetchJson(`${baseUrl}/object_info`, OBJECT_INFO_TIMEOUT_MS)
+    const data = await fetchJson(`${baseUrl}/api/object_info`, OBJECT_INFO_TIMEOUT_MS)
     if (!data) return null
     const types = new Set<string>()
     const moduleByType = new Map<string, string>()
@@ -236,15 +236,24 @@ export class CapabilityService {
     if (!cfg) return null
     const baseUrl = instanceBaseUrl(cfg)
 
-    const [stats, features, jobsProbe, assetsProbe] = await Promise.all([
-      fetchJson(`${baseUrl}/system_stats`),
-      fetchJson(`${baseUrl}/features`),
+    const [stats, featuresRaw, jobsProbe, assetsProbe] = await Promise.all([
+      fetchJson(`${baseUrl}/api/system_stats`),
+      fetchJson(`${baseUrl}/api/features`),
       fetchJson(`${baseUrl}/api/jobs?limit=1`),
       fetchJson(`${baseUrl}/api/assets?limit=1`)
     ])
 
     const parsed = parseSystemStats(stats)
+    const features = parseFeatures(featuresRaw)
+    const bootId = asString(features.server_boot_id)
     const online = stats !== null && ('system' in stats || 'devices' in stats)
+    // A different server_boot_id proves ComfyUI restarted under the same URL:
+    // cached node definitions and the last online version are stale.
+    const previous = this.cache.get(cfg.id)?.caps
+    if (previous?.bootId && bootId && previous.bootId !== bootId) {
+      this.objectInfoCache.delete(cfg.id)
+      this.versionCache.delete(cfg.id)
+    }
     const caps: InstanceCapabilities = {
       instanceId: cfg.id,
       baseUrl,
@@ -259,7 +268,8 @@ export class CapabilityService {
       deployEnvironment: parsed.deployEnvironment,
       argv: parsed.argv,
       packages: parsed.packages,
-      features: parseFeatures(features),
+      features,
+      bootId,
       // jobsApi is PROBED, never version-guessed (0.1.10).
       jobsApi: Boolean(jobsProbe && Array.isArray(jobsProbe.jobs)),
       // assetsApi is PROBED via a live request (0.1.14): the route answers

@@ -9,7 +9,7 @@
  */
 import { randomUUID } from 'crypto'
 import { lstatSync, realpathSync } from 'fs'
-import { dirname, resolve } from 'path'
+import { basename, dirname, join, resolve } from 'path'
 import { isPathInside, normalizeForCompare, resolveInsideAnyRoot } from './security'
 
 export type PathCapabilityScope = 'read' | 'write' | 'exec'
@@ -40,6 +40,42 @@ function isSymlinkRoot(p: string): boolean {
     return lstatSync(p).isSymbolicLink()
   } catch {
     return false
+  }
+}
+
+/**
+ * Resolve symlinks in every existing prefix of a path and append any missing
+ * tail lexically. Returns null on a dangling/inaccessible symlink ancestor so
+ * write containment can fail closed.
+ */
+function resolvePathWithMissing(p: string): string | null {
+  const abs = resolve(p)
+  try {
+    return realpathSync(abs)
+  } catch {
+    /* target (or an ancestor) does not exist */
+  }
+  const tail: string[] = []
+  let cur = abs
+  for (;;) {
+    const parent = dirname(cur)
+    if (parent === cur) return null
+    tail.unshift(basename(cur))
+    cur = parent
+    let exists = false
+    try {
+      lstatSync(cur)
+      exists = true
+    } catch {
+      exists = false
+    }
+    if (!exists) continue
+    try {
+      const real = realpathSync(cur)
+      return tail.length ? join(real, ...tail) : real
+    } catch {
+      return null
+    }
   }
 }
 
@@ -89,43 +125,78 @@ export class PathCapabilityStore {
   }
 
   /** Roots currently valid for a scope (used by legacy read-only allow-lists). */
-  rootsFor(scope: PathCapabilityScope): string[] {
-    return [...new Set(this.list(scope).map((c) => c.root))]
+  rootsFor(scope: PathCapabilityScope, opts?: { instanceId?: string }): string[] {
+    return [
+      ...new Set(
+        this.list(scope)
+          .filter(
+            (c) =>
+              !c.instanceId || (opts?.instanceId !== undefined && c.instanceId === opts.instanceId)
+          )
+          .map((c) => c.root)
+      )
+    ]
+  }
+
+  private matchesCap(
+    target: string,
+    scope: PathCapabilityScope,
+    opts?: { instanceId?: string },
+    resolveRoot: (root: string) => string | null = realpathOrSelf
+  ): boolean {
+    for (const cap of this.caps.values()) {
+      if (cap.scope !== scope) continue
+      // An instance-scoped capability is only valid when the caller names the
+      // same instance. Omitting opts.instanceId must not turn it global.
+      if (cap.instanceId && cap.instanceId !== opts?.instanceId) continue
+      const root = resolveRoot(cap.root)
+      if (!root) continue
+      if (target === root || isPathInside(target, root)) return true
+    }
+    return false
   }
 
   /**
    * True when `candidate` resolves inside a live capability for this scope.
-   * Existing paths are resolved (symlinks) before containment; write targets
-   * that do not exist yet are checked lexically against their real parent.
+   * Existing paths are resolved (symlinks) before containment.
+   *
+   * Writes are stricter: an existing target that is itself a symlink is
+   * rejected even if its target happens to be inside a cap, and a not-yet-
+   * created target is only accepted when its NEAREST existing ancestor's real
+   * path is inside a write cap. Walking further up after a symlinked ancestor
+   * resolves outside would let the lexical parent bypass the boundary.
    */
   covers(candidate: string, scope: PathCapabilityScope, opts?: { instanceId?: string }): boolean {
     if (!candidate || candidate.includes('\0')) return false
     this.prune()
+    if (scope === 'write') return this.coversWrite(candidate, opts)
     const target = realpathOrSelf(candidate)
-    for (const cap of this.caps.values()) {
-      if (cap.scope !== scope) continue
-      if (opts?.instanceId && cap.instanceId && cap.instanceId !== opts.instanceId) continue
-      const root = realpathOrSelf(cap.root)
-      if (target === root || isPathInside(target, root)) return true
-    }
-    if (scope === 'write') {
-      // Resolve the nearest existing ancestor so a not-yet-created file is
-      // validated against the same (real) root it will live under.
-      let parent = dirname(resolve(candidate))
-      for (let i = 0; i < 8; i++) {
-        const realParent = realpathOrSelf(parent)
-        for (const cap of this.caps.values()) {
-          if (cap.scope !== 'write') continue
-          if (opts?.instanceId && cap.instanceId && cap.instanceId !== opts.instanceId) continue
-          const root = realpathOrSelf(cap.root)
-          if (realParent === root || isPathInside(realParent, root)) return true
-        }
-        const next = dirname(parent)
-        if (next === parent) break
-        parent = next
+    return this.matchesCap(target, scope, opts)
+  }
+
+  private coversWrite(candidate: string, opts?: { instanceId?: string }): boolean {
+    const abs = resolve(candidate)
+    try {
+      const st = lstatSync(abs)
+      // Existing write targets must not themselves be symlinks, even if the
+      // link target happens to resolve inside the approved root.
+      if (st.isSymbolicLink()) return false
+      let real: string
+      try {
+        real = realpathSync(abs)
+      } catch {
+        return false
       }
+      return this.matchesCap(real, 'write', opts, resolvePathWithMissing)
+    } catch {
+      /* target does not exist yet */
     }
-    return false
+    // Not created yet: resolve the nearest existing ancestor's real path, then
+    // append the missing tail. A failing containment check here must not walk
+    // further up — that fallback would bypass a symlinked parent pointing out.
+    const target = resolvePathWithMissing(abs)
+    if (!target) return false
+    return this.matchesCap(target, 'write', opts, resolvePathWithMissing)
   }
 
   /** Reject a symlinked root (output/thumb/export-script containment). */

@@ -2,10 +2,11 @@
 
 ## Supported versions
 
-| Version         | Supported                |
-| --------------- | ------------------------ |
-| 0.2.5           | ✅                       |
-| 0.2.4 and older | ❌ (upgrade recommended) |
+| Version         | Supported                                |
+| --------------- | ---------------------------------------- |
+| 0.2.7           | ✅                                       |
+| 0.2.6           | ✅ (security fixes in 0.2.7 recommended) |
+| 0.2.5 and older | ❌ (upgrade recommended)                 |
 
 ## Threat model
 
@@ -35,6 +36,40 @@ Controls added in 0.2.5:
   continuity-pinned after the first verified download (a changed archive for the same tag is refused);
   nightly/master archives follow a mutable branch and are not content-pinned. App updates require a
   trusted GitHub publisher and no longer auto-install on quit.
+
+Controls hardened in 0.2.7:
+
+- **Backup restore is untrusted input**: restored `pythonPath` must be an anchored
+  interpreter-shaped path (bare commands and pseudo paths are cleared), backup
+  model records are validated against trusted local model roots and extensions,
+  backup-provided `modelScanRoots` cannot whitelist themselves, and API keys are
+  never imported from a backup.
+- **Model operations**: delete/move/batch-rename revalidate the record path
+  against trusted model roots, allowed extensions, realpath containment and
+  symlink refusal; `assertSafeDestDir` resolves the nearest existing ancestor.
+- **Zip extraction**: `safeUnzip` extracts into a fresh staging directory and
+  validates before moving into the destination; failures remove only staging,
+  never pre-existing caller files; entry-count limits and symlink checks apply.
+- **Downloads**: HTTP 416 only promotes a `.part` with a matching SHA-256 or
+  known total size; truncated/windowed 206 responses restart cleanly; recursive
+  retries keep the current AbortController; write-stream errors are handled.
+- **Update chain**: per-instance update journal/pins/provenance, pre-update
+  metadata restored on rollback, stable↔nightly git reattachment, torch index
+  not overridden by the package mirror, and fail-closed electron-updater trust
+  checks (including manual fallback results).
+- **Environment migration**: failed archiving of an old venv never deletes the
+  original; environment markers are merged atomically instead of rewriting away
+  ComfyUI provenance fields.
+- **Path capabilities & IPC**: write capabilities reject existing/dangling
+  symlinks and symlinked parents; instance-scoped grants require a matching
+  instance id; `env.probe` validates venv/interpreter approval; `instance.patch`
+  cannot change path fields or use a spoofed path for validation; imported
+  settings cannot grant an unapproved aria2 executable.
+- **Node pack install gate**: Registry/Manager installs cannot smuggle an
+  arbitrary repository/url through renderer-supplied source fields.
+- **ComfyUI 0.50**: REST calls use the `/api` prefix (deprecated unprefixed
+  routes are avoided); `/features.server_boot_id` invalidates cached node
+  definitions after a server restart.
 
 ## Reporting a vulnerability
 

@@ -1,15 +1,17 @@
 /**
- * Attention-accelerator status (0.2.6).
+ * Attention-accelerator status (0.2.6; Comfy Kitchen added in 0.2.7).
  *
- * The instance detail card needs one honest answer for SageAttention and
- * xFormers: is the package present, is the installed version usable, and can
- * the curated install path run on this platform? The renderer already has the
- * full `EnvProbe` package list and the launch profile, so this stays a pure
- * function with no extra IPC.
+ * The instance detail card needs one honest answer for SageAttention,
+ * xFormers and Comfy Kitchen: is the package present, is the installed version
+ * usable, and can the curated install path run on this platform? The renderer
+ * already has the full `EnvProbe` package list and the launch profile, so this
+ * stays a pure function with no extra IPC.
  */
 import type { EnvProbe, LaunchProfile } from './types'
 
-export type AttentionPackageId = 'sageattention' | 'xformers'
+export type AttentionPackageId = 'sageattention' | 'xformers' | 'comfy-kitchen'
+/** Packages that have a curated install/upgrade recipe. */
+export type AttentionInstallableId = Exclude<AttentionPackageId, 'comfy-kitchen'>
 export type AttentionPackageStatus =
   'unknown' | 'not-installed' | 'installed' | 'outdated' | 'unsupported'
 
@@ -24,11 +26,14 @@ export interface AttentionPackageState {
 export interface AttentionOverview {
   sageattention: AttentionPackageState
   xformers: AttentionPackageState
+  comfyKitchen: AttentionPackageState
   /** The launch profile selects `--use-sage-attention`. */
   sageActive: boolean
+  /** The launch profile selects `--use-ck-attention`. */
+  ckActive: boolean
   /** The launch profile selects `--disable-xformers`. */
   xformersDisabled: boolean
-  /** Raw launch-profile backend (`default` / `sage` / `flash` / …). */
+  /** Raw launch-profile backend (`default` / `sage` / `flash` / `ck` / …). */
   backend: string
 }
 
@@ -36,7 +41,12 @@ function installedPackage(
   probe: EnvProbe | null | undefined,
   id: AttentionPackageId
 ): { version: string } | undefined {
-  const found = probe?.packages?.find((p) => String(p.name || '').toLowerCase() === id)
+  const wanted = id.toLowerCase()
+  const alt = wanted.replace(/-/g, '_')
+  const found = probe?.packages?.find((p) => {
+    const name = String(p.name || '').toLowerCase()
+    return name === wanted || name === alt
+  })
   return found ? { version: String(found.version || '') } : undefined
 }
 
@@ -109,6 +119,20 @@ function xformersState(
   }
 }
 
+function comfyKitchenState(probe: EnvProbe | null | undefined): AttentionPackageState {
+  const id: AttentionPackageId = 'comfy-kitchen'
+  if (!probe) return { id, status: 'unknown', canInstall: false }
+  const installed = installedPackage(probe, id)
+  if (!installed) return { id, status: 'not-installed', canInstall: false }
+  return {
+    id,
+    status: 'installed',
+    version: installed.version || undefined,
+    // Shipped as a ComfyUI requirement, not a curated standalone install.
+    canInstall: false
+  }
+}
+
 export function attentionOverview(
   probe: EnvProbe | null | undefined,
   profile: LaunchProfile | undefined,
@@ -120,8 +144,10 @@ export function attentionOverview(
   return {
     backend,
     sageActive: backend === 'sage' || flags.has('--use-sage-attention'),
+    ckActive: backend === 'ck' || flags.has('--use-ck-attention'),
     xformersDisabled: Boolean(profile?.disableXformers) || flags.has('--disable-xformers'),
     sageattention: sageAttentionState(probe, platform),
-    xformers: xformersState(probe, platform)
+    xformers: xformersState(probe, platform),
+    comfyKitchen: comfyKitchenState(probe)
   }
 }

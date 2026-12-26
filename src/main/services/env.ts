@@ -15,6 +15,7 @@ import { loadSettings } from './db'
 import { killProcessTree } from './processTree'
 import { comfyChildEnv } from './childEnv'
 import { acquireEnvLock } from './envLock'
+import { mergeEnvMarker } from './envMarker'
 import { parsePipRequirement } from '@shared/pipVersion'
 
 const execFileAsync = promisify(execFile)
@@ -814,24 +815,27 @@ export class EnvService extends EventEmitter {
       throw e
     }
     const ac = new AbortController()
-    this.repairAbort = ac
-    // Caller-supplied signal (tests/other callers) aborts this run too.
-    opts.signal?.addEventListener('abort', () => ac.abort(), { once: true })
-    const signal = ac.signal
-    // Reset any stale run so the UI gets a fresh progress stream.
-    this.repairProgress = null
-    this.emitRepair(
-      id,
-      'preflight',
-      'running',
-      'Locating Python…',
-      undefined,
-      'update.msgPreflightRun'
-    )
-
     // 0.2.5 WP0: repair writes the same venv as node installs/migration.
+    // Acquire the lock BEFORE publishing repairAbort: an ENV_BUSY refusal must
+    // not leave `repairAbort` set and every later repair stuck on busy.
     const releaseEnvLock = acquireEnvLock(id, 'env-repair')
+    const signal = ac.signal
+    const onCallerAbort = (): void => ac.abort()
     try {
+      this.repairAbort = ac
+      // Caller-supplied signal (tests/other callers) aborts this run too.
+      if (opts.signal?.aborted) ac.abort()
+      else opts.signal?.addEventListener('abort', onCallerAbort, { once: true })
+      // Reset any stale run so the UI gets a fresh progress stream.
+      this.repairProgress = null
+      this.emitRepair(
+        id,
+        'preflight',
+        'running',
+        'Locating Python…',
+        undefined,
+        'update.msgPreflightRun'
+      )
       throwIfAborted()
       const config = loadInstanceConfigs().find((c) => c.id === id)
       if (!config) throw new Error(`Instance not found: ${id}`)
@@ -1137,20 +1141,15 @@ export class EnvService extends EventEmitter {
       const actualMatch = String(probe.pythonVersion || '').match(/3\.13(?:\.\d+)?/)
       const actualPythonVersion = actualMatch ? actualMatch[0] : '3.13'
       // EnvMarker: audit/launch/install all check this before trusting a venv.
+      // Merge-write preserves torchChannel/comfyVersion/comfyZipSha256 fields
+      // that other subsystems own.
       try {
-        writeFileSync(
-          join(dirname(comfyDir), '.comfypilot-env.json'),
-          JSON.stringify(
-            {
-              venvPath,
-              pythonPath: pythonInVenv,
-              pythonVersion: actualPythonVersion,
-              updatedAt: Date.now()
-            },
-            null,
-            2
-          )
-        )
+        mergeEnvMarker(join(dirname(comfyDir), '.comfypilot-env.json'), {
+          venvPath,
+          pythonPath: pythonInVenv,
+          pythonVersion: actualPythonVersion,
+          updatedAt: Date.now()
+        })
       } catch {
         /* marker is advisory */
       }
@@ -1180,6 +1179,7 @@ export class EnvService extends EventEmitter {
       if (rp) rp.errorCode = (err as { code?: string })?.code || 'REPAIR_FAILED'
       throw err
     } finally {
+      opts.signal?.removeEventListener('abort', onCallerAbort)
       releaseEnvLock()
       if (this.repairAbort === ac) this.repairAbort = null
     }

@@ -817,6 +817,9 @@ function seedPack(opts: {
 /** Standard registry install API + zip download responses. */
 function seedRegistryApi(body: Record<string, unknown>): void {
   setFetch(async (url) => {
+    if (url.includes('/nodes/') && !url.includes('/install')) {
+      return makeRes({ status: body.status === 'banned' ? 'banned' : 'active' })
+    }
     if (url.includes('/nodes/') && url.includes('/install')) return makeRes(body)
     if (url.includes('.zip')) return makeRes('zip-bytes')
     throw new Error('unexpected ' + url)
@@ -1369,6 +1372,50 @@ describe('destination collisions and cleanup resilience', () => {
     })
     expect(rec.name).toBe('PostOk')
     h.state.unlinkFail.clear()
+  })
+})
+
+// =====================================================================
+// 0.2.7 install rollback after publish
+// =====================================================================
+describe('install rollback after publish', () => {
+  it('removes the published dir and DB record when afterInstall upsert throws', async () => {
+    seedRegistryApi({ url: 'https://cdn.example/pack.zip' })
+    zipSafeMock.safeUnzip.mockImplementation(async (_zip: string, dest?: string) => {
+      const d = dest || join(ROOT, 'RollUpsert')
+      h.mkdirPath(d)
+      h.writeFile(join(d, '__init__.py'), 'NODE_CLASS_MAPPINGS = {"RollNode": None}\n')
+      h.writeFile(join(d, 'pyproject.toml'), 'name = "RollUpsert"\nversion = "1.0.0"\n')
+    })
+    h.state.upsertThrowOnce = true
+    await expect(
+      nodePackService.install({ id: 'RollUpsert', source: 'registry', instanceId: 'inst-1' })
+    ).rejects.toThrow(/db upsert down/i)
+    expect(h.state.dirs.has(join(ROOT, 'RollUpsert'))).toBe(false)
+    expect(h.state.nodePacks.some((p) => p.name === 'RollUpsert')).toBe(false)
+    const { envLockOwner } = await import('../../src/main/services/envLock')
+    expect(envLockOwner('inst-1')).toBeUndefined()
+  })
+
+  it('removes the published dir when afterInstall pip is cancelled', async () => {
+    seedRegistryApi({ url: 'https://cdn.example/pack.zip' })
+    zipSafeMock.safeUnzip.mockImplementation(async (_zip: string, dest?: string) => {
+      const d = dest || join(ROOT, 'RollAbort')
+      h.mkdirPath(d)
+      h.writeFile(join(d, 'requirements.txt'), 'requests\n')
+      h.writeFile(join(d, 'pyproject.toml'), 'name = "RollAbort"\nversion = "1.0.0"\n')
+    })
+    const envMod = await import('../../src/main/services/env')
+    const installReq = envMod.installRequirements as unknown as ReturnType<typeof vi.fn>
+    const abort = Object.assign(new Error('aborted'), { name: 'AbortError' })
+    installReq.mockRejectedValueOnce(abort)
+    await expect(
+      nodePackService.install({ id: 'RollAbort', source: 'registry', instanceId: 'inst-1' })
+    ).rejects.toMatchObject({ code: 'OP_CANCELLED' })
+    expect(h.state.dirs.has(join(ROOT, 'RollAbort'))).toBe(false)
+    expect(h.state.nodePacks.some((p) => p.name === 'RollAbort')).toBe(false)
+    const { envLockOwner } = await import('../../src/main/services/envLock')
+    expect(envLockOwner('inst-1')).toBeUndefined()
   })
 })
 

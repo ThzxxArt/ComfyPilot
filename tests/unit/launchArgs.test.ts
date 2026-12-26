@@ -353,3 +353,92 @@ describe('warnLaunchArgs', () => {
     expect(validateLaunchArgs(args)).toEqual([])
   })
 })
+
+describe('0.2.7 ComfyUI 0.50 launch-arg alignment', () => {
+  it('renders every remaining profile enum branch and version comparison edge', async () => {
+    expect(
+      renderLaunchProfile({
+        cache: 'classic',
+        attentionUpcast: 'force',
+        asyncOffload: 'off',
+        attention: 'nope' as never,
+        unetPrecision: 'nope' as never,
+        vaePrecision: 'nope' as never,
+        textEncoderPrecision: 'nope' as never
+      })
+    ).toEqual(['--cache-classic', '--force-upcast-attention', '--disable-async-offload'])
+    expect(renderLaunchProfile({ cache: 'high-ram', cacheLru: 0 })).toEqual(['--high-ram'])
+    expect(renderLaunchProfile({ cache: 'lru' })).toEqual(['--cache-lru', '4'])
+    const { versionAtLeast } = await import('../../src/shared/launchArgs')
+    expect(versionAtLeast('1.0', '1.0.0')).toBe(true)
+    expect(versionAtLeast('1.0.0', '1.0')).toBe(true)
+    expect(launchArgWarningKey('something-else')).toBe('launchArgs.warnRecentFlag')
+    expect(launchArgWarningKey('deprecated-flag')).toBe('launchArgs.warnDeprecatedFlag')
+  })
+
+  it('renders two cache-ram thresholds and max-concurrent-workflows', () => {
+    expect(
+      renderLaunchProfile({
+        cacheRam: 10,
+        cacheRamInactive: 64,
+        maxConcurrentWorkflows: 2
+      })
+    ).toEqual(['--cache-ram', '10', '64', '--max-concurrent-workflows', '2'])
+    // Inactive threshold without the first value is not emitted (order matters upstream).
+    expect(renderLaunchProfile({ cacheRamInactive: 64 })).toEqual([])
+    // Invalid/zero concurrency is not silently rendered as 0.
+    expect(renderLaunchProfile({ maxConcurrentWorkflows: 0 })).toEqual([])
+    expect(renderLaunchProfile({ maxConcurrentWorkflows: 3.9 })).toEqual([
+      '--max-concurrent-workflows',
+      '3'
+    ])
+  })
+
+  it('validates =value forms, integer bounds and cache-ram forms', () => {
+    expect(validateLaunchArgs(['--max-concurrent-workflows=2'])).toEqual([])
+    expect(validateLaunchArgs(['--max-concurrent-workflows', '0']).map((e) => e.code)).toEqual([
+      'invalid-number'
+    ])
+    expect(validateLaunchArgs(['--max-concurrent-workflows=1.5']).map((e) => e.flag)).toEqual([
+      '--max-concurrent-workflows'
+    ])
+    expect(validateLaunchArgs(['--max-concurrent-workflows=abc']).map((e) => e.flag)).toEqual([
+      '--max-concurrent-workflows'
+    ])
+    expect(validateLaunchArgs(['--port=9999', '--preview-size=256'])).toEqual([])
+    expect(validateLaunchArgs(['--port=not-a-port']).map((e) => e.flag)).toEqual(['--port'])
+    expect(validateLaunchArgs(['--cache-ram=4', '8'])).toEqual([])
+    expect(validateLaunchArgs(['--cache-ram=4', '8', '16']).map((e) => e.flag)).toEqual([
+      '--cache-ram'
+    ])
+    expect(validateLaunchArgs(['--cache-ram=-1']).map((e) => e.flag)).toEqual(['--cache-ram'])
+    expect(validateLaunchArgs(['--cache-ram=']).map((e) => e.flag)).toEqual(['--cache-ram'])
+    expect(validateLaunchArgs(['--cuda-device=0,1'])).toEqual([])
+    expect(validateLaunchArgs(['--cuda-device=bad']).map((e) => e.flag)).toEqual(['--cuda-device'])
+  })
+
+  it('detects conflicts written in --flag=value form', () => {
+    const codes = validateLaunchArgs([
+      '--cache-ram=8',
+      '--cache-none',
+      '--use-sage-attention',
+      '--use-ck-attention=1'
+    ]).map((e) => e.code)
+    expect(codes).toContain('cache-conflict')
+    expect(codes).toContain('attention-conflict')
+  })
+
+  it('warns per-flag since version and understands --flag=value', () => {
+    const unknown = warnLaunchArgs(['--nope=1'])
+    expect(unknown).toEqual([{ code: 'unknown-flag', flag: '--nope', level: 'warning' }])
+    expect(warnLaunchArgs(['--max-concurrent-workflows', '2'], { version: '0.47.0' })).toEqual([
+      { code: 'recent-flag', flag: '--max-concurrent-workflows', level: 'warning' }
+    ])
+    expect(warnLaunchArgs(['--max-concurrent-workflows=2'], { version: '0.48.0' })).toEqual([])
+    expect(warnLaunchArgs(['--max-concurrent-workflows=2'])).toEqual([
+      { code: 'recent-flag', flag: '--max-concurrent-workflows', level: 'info' }
+    ])
+    expect(warnLaunchArgs(['--fast-disk=1', '--fast-disk=0'], { version: '0.39.0' })).toEqual([])
+    expect(warnLaunchArgs(['--supported=1'], { supportedFlags: ['--supported'] })).toEqual([])
+  })
+})

@@ -38,6 +38,44 @@ describe('zipWrite (0.2.0)', () => {
     ])
     expect(uniqueZipNames(['a.json', 'a.png'])).toEqual(['a.json', 'a.png'])
   })
+
+  it('resolves collisions with pre-existing suffixed names and case variants (0.2.7)', async () => {
+    const { uniqueZipNames } = await import('../../src/main/services/zipWrite')
+    const names = uniqueZipNames(['a.txt', 'a.txt', 'a (1).txt'])
+    expect(names).toHaveLength(3)
+    expect(new Set(names.map((n) => n.toLowerCase())).size).toBe(3)
+    expect(names.filter((n) => n === 'a.txt')).toHaveLength(1)
+    expect(names).toContain('a (1).txt')
+
+    const mixed = uniqueZipNames(['A.TXT', 'a.txt', 'a (1).TXT'])
+    expect(mixed).toHaveLength(3)
+    expect(new Set(mixed.map((n) => n.toLowerCase())).size).toBe(3)
+    expect(mixed[0]).toBe('A.TXT')
+    expect(mixed[2]).toBe('a (1).TXT')
+  })
+
+  it('sanitizes empty/dot/traversal and control-character names (0.2.7)', async () => {
+    const { uniqueZipNames } = await import('../../src/main/services/zipWrite')
+    const names = uniqueZipNames([
+      '',
+      '.',
+      '..',
+      '...',
+      '   ',
+      'a\0b.txt',
+      'bad\nname.txt',
+      '../evil.txt',
+      '..\\win.json'
+    ])
+    expect(
+      names.every(
+        (n) => n.length > 0 && n !== '.' && n !== '..' && !/[\0\r\n\t]/.test(n) && !/[\\/]/.test(n)
+      )
+    ).toBe(true)
+    expect(names).toContain('evil.txt')
+    expect(names).toContain('win.json')
+    expect(new Set(names.map((n) => n.toLowerCase())).size).toBe(names.length)
+  })
 })
 
 describe('zipWrite', () => {
@@ -100,5 +138,16 @@ describe('zipWrite', () => {
   it('rejects entries with neither path nor content', async () => {
     const { writeZip } = await import('../../src/main/services/zipWrite')
     expect(() => writeZip(join(ROOT, 'bad.zip'), [{ name: 'x' } as never])).toThrow()
+  })
+
+  it('deduplicates direct duplicate names while writing', async () => {
+    const { writeZip } = await import('../../src/main/services/zipWrite')
+    const out = join(ROOT, 'dups.zip')
+    writeZip(out, [
+      { name: '../same.txt', content: 'one' },
+      { name: 'same.txt', content: 'two' }
+    ])
+    const entries = readZipEntries(readFileSync(out))
+    expect(entries.map((e) => e.name)).toEqual(['same.txt', 'same (1).txt'])
   })
 })

@@ -215,16 +215,16 @@ describe('Manager facts and writes (0.2.5 WP4)', () => {
     expect(existsSync(paths.configPath)).toBe(false)
   })
 
-  it('installs 4.4.2 through pip only when missing and refreshes the cached version', async () => {
+  it('installs 4.7 through pip only when missing and refreshes the cached version', async () => {
     const info = await installManagerV4(cfg(comfy))
     expect(info.ok).toBe(true)
-    expect(h.installCalls).toEqual(['comfyui-manager==4.4.2'])
-    expect(info.info.version).toBe('4.4.2')
+    expect(h.installCalls).toEqual(['comfyui-manager==4.7'])
+    expect(info.info.version).toBe('4.7')
     expect(info.info.source).toBe('pip')
   })
 
-  it('does not reinstall an already-installed 4.4.2', async () => {
-    h.pipVersion = '4.4.2'
+  it('does not reinstall an already-installed 4.7', async () => {
+    h.pipVersion = '4.7'
     const info = await installManagerV4(cfg(comfy))
     expect(info.ok).toBe(true)
     expect(h.installCalls).toEqual([])
@@ -238,7 +238,7 @@ describe('Manager facts and writes (0.2.5 WP4)', () => {
     expect(result.ok).toBe(false)
     expect(result.rolledBack).toBe(true)
     expect(result.message).toMatch(/mirror 500/)
-    expect(h.installCalls).toEqual(['comfyui-manager==4.4.2', 'comfyui-manager==4.4.1'])
+    expect(h.installCalls).toEqual(['comfyui-manager==4.7', 'comfyui-manager==4.4.1'])
     expect(result.info.version).toBe('4.4.1')
   })
 
@@ -247,6 +247,21 @@ describe('Manager facts and writes (0.2.5 WP4)', () => {
     const result = await installManagerV4(cfg(comfy))
     expect(result.ok).toBe(false)
     expect(result.rolledBack).toBe(false)
-    expect(h.installCalls).toEqual(['comfyui-manager==4.4.2'])
+    expect(h.installCalls).toEqual(['comfyui-manager==4.7'])
+  })
+
+  it('warns for every pre-4.4 Manager version, including 3.38–3.99 and 4.0–4.3', async () => {
+    for (const version of ['3.39', '3.50', '4.0', '4.3', '4.4', '4.7']) {
+      const dir = join(root, `mgr-${version}`)
+      mkdirSync(dir, { recursive: true })
+      h.instances = [cfg(dir) as unknown as Record<string, unknown>]
+      h.pipVersion = version
+      const info = await getManagerInfo(cfg(dir))
+      if (['3.39', '3.50', '4.0', '4.3'].includes(version)) {
+        expect(info.warnings.join(' ')).toMatch(/predates the v4\.4/i)
+      } else {
+        expect(info.warnings.join(' ')).not.toMatch(/predates the v4\.4/i)
+      }
+    }
   })
 })

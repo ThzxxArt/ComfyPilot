@@ -40,19 +40,24 @@ while iterating.
 
 ## What is covered where
 
-| Area                                | Representative tests                                                                                     |
-| ----------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Effective port/listen/dirs          | `tests/unit/instanceLayout.test.ts`, `tests/unit/outputDir.test.ts`                                      |
-| Health state machine + real HTTP    | `tests/unit/health.test.ts`, `tests/helpers/fakeComfyServer.ts`                                          |
-| Rescue/control/safe mode            | `tests/unit/control.test.ts`                                                                             |
-| Installer run isolation / env truth | `tests/integration/installerRunPlan.test.ts`, `tests/unit/envTruth.test.ts`                              |
-| Manager v4.4                        | `tests/unit/managerConfig.test.ts`, `tests/unit/managerChannel.test.ts`                                  |
-| Stable updates / node rollback      | `tests/unit/updaterPipeline.test.ts`, `tests/unit/nodePackUpdate.test.ts`                                |
-| Runtime matrix                      | `tests/unit/wp6RuntimeMatrix.test.ts`                                                                    |
-| Security boundaries                 | `tests/unit/wp025PathCapability.test.ts`, `wp025DownloadSecurity.test.ts`, `wp025OutputSecurity.test.ts` |
-| Desktop shortcuts / autostart       | `tests/unit/desktopService.test.ts`, `tests/unit/trayService.test.ts`                                    |
-| Migration failure / rollback        | `tests/unit/dataMigration.test.ts`                                                                       |
-| Release gates                       | `tests/unit/gates.test.ts` (coverage ratchet, asar, CSP)                                                 |
+| Area                                | Representative tests                                                                                       |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Effective port/listen/dirs          | `tests/unit/instanceLayout.test.ts`, `tests/unit/outputDir.test.ts`                                        |
+| Health state machine + real HTTP    | `tests/unit/health.test.ts`, `tests/helpers/fakeComfyServer.ts`                                            |
+| Rescue/control/safe mode            | `tests/unit/control.test.ts`                                                                               |
+| Installer run isolation / env truth | `tests/integration/installerRunPlan.test.ts`, `tests/unit/envTruth.test.ts`                                |
+| Manager v4.4                        | `tests/unit/managerConfig.test.ts`, `tests/unit/managerChannel.test.ts`                                    |
+| Stable updates / node rollback      | `tests/unit/updaterPipeline.test.ts`, `tests/unit/nodePackUpdate.test.ts`                                  |
+| Runtime matrix                      | `tests/unit/wp6RuntimeMatrix.test.ts`                                                                      |
+| Security boundaries                 | `tests/unit/wp025PathCapability.test.ts`, `wp025DownloadSecurity.test.ts`, `wp025OutputSecurity.test.ts`   |
+| Desktop shortcuts / autostart       | `tests/unit/desktopService.test.ts`, `tests/unit/trayService.test.ts`                                      |
+| Migration failure / rollback        | `tests/unit/dataMigration.test.ts`, `pythonMigration.test.ts`                                              |
+| Backup / zip / download boundaries  | `tests/unit/backupService.test.ts`, `zipSafeStaging.test.ts`, `modelDownloadResume.test.ts`                |
+| Updater / env / IPC trust           | `tests/unit/updaterPipeline.test.ts`, `envTruth.test.ts`, `instanceLiveness.test.ts`, `ipcDomains.test.ts` |
+| ComfyUI 0.50 alignment              | `tests/unit/launchArgs.test.ts`, `capabilities.test.ts`, `modelReconcile.test.ts`, `attention*.test.ts`    |
+| Node install policy gate            | `tests/unit/nodePackInstallHandler.test.ts`, `nodePackService.test.ts`                                     |
+| Workflow conversion / library       | `tests/unit/workflowConvert.test.ts`, `workflowHardening.test.ts`, `workflowFingerprint.test.ts`           |
+| Release gates                       | `tests/unit/gates.test.ts` (coverage ratchet, asar, CSP)                                                   |
 
 ## Windows packaged smoke
 
@@ -68,3 +73,7 @@ packaged layout.
 
 The 10 Windows scenarios are listed in `docs/PLAN-0.2.5.md` §8.2. Unit tests cannot substitute for
 them. Any scenario not executed on a real Windows 10/11 machine must be reported as **未验证**.
+
+0.2.7 adds a second external-acceptance list (ComfyUI 0.50 Attention card incl. Comfy Kitchen,
+multi-concurrent launch, backup/zip/model boundary refusal, Manager 4.7, update rollback/restore)
+in the Release notes; these also remain **未验证** unless executed on a real Windows desktop.

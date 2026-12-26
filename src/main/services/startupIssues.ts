@@ -14,6 +14,14 @@
  * as triton/onnx. The `Import times for custom nodes` block is the ground
  * truth: a pack listed there loaded successfully, so a missing module found
  * in its warnings is optional by definition.
+ *
+ * 0.2.7 (WP4): ComfyUI 0.39+/0.50 prefixes log lines with `[LEVEL]` (often
+ * wrapped in ANSI colour codes), e.g. `[INFO]    0.3 seconds: ...` and
+ * `[INFO] Import times for custom nodes:`. Parse those lines too, keep
+ * scanning the import-times block past failed rows (one failure must not hide
+ * later loaded packs), retain missing module names from
+ * `Cannot import ...: No module named 'x'` lines, and never downgrade a real
+ * pack failure to "optional" solely because of a vague hint.
  */
 import { stripAnsi } from '@shared/logLine'
 import type { InstanceStartupIssue, InstanceStartupIssues } from '@shared/types'
@@ -33,12 +41,28 @@ const OPTIONAL_MODULES = new Set(['torch_npu', 'OpenGL_accelerate', 'torch_npu.u
  * Node-level degradation phrases. They mean one node (or one accelerator) is
  * unavailable, not that the pack failed to import. Anchored loosely because
  * every pack words it differently.
+ *
+ * 0.2.7: removed the overly broad `Error loading <Node>:` rule here. That
+ * phrase can be a pack-level fatal error; we only treat hints as optional when
+ * the pack is independently proven loaded (import-times cross-check).
  */
 const OPTIONAL_NODE_HINT =
-  /(could not be imported|could not load|will be unavailable|nodes? not available|package is not installed|error loading [^:]+:)/i
+  /(could not be imported|could not load|will be unavailable|nodes? not available|package is not installed|optional (?:node|dependency|feature)\b)/i
 
-/** One `0.1 seconds: <path>` line inside the import-times block. */
-const IMPORT_TIME_LINE = /^\d+(?:\.\d+)? seconds:\s*(.+)$/i
+/** One `0.1 seconds: <path>` row inside the import-times block. */
+const IMPORT_TIME_ROW =
+  /^(\d+(?:\.\d+)?)\s*seconds(?:\s*\((IMPORT FAILED|PRESTARTUP FAILED)\))?:\s*(.+?)\s*$/i
+
+/** ComfyUI 0.39+ log lines carry a bracketed level prefix after ANSI stripping. */
+const LEVEL_PREFIX = /^\[(?:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)\]\s*/i
+const NO_MODULE_RE = /No module named\s+['"]([^'"]+)['"]/
+
+function normalizeLogLine(raw: string): string {
+  let text = stripAnsi(raw).trim()
+  // Strip a leading `[INFO]` / `[WARNING]` / ... prefix (possibly repeated).
+  while (LEVEL_PREFIX.test(text)) text = text.replace(LEVEL_PREFIX, '').trim()
+  return text
+}
 
 /**
  * Packs that finished importing, from ComfyUI's own `Import times for custom
@@ -49,7 +73,7 @@ function collectLoadedPacks(messages: string[]): Set<string> {
   const loaded = new Set<string>()
   let inImportTimes = false
   for (const raw of messages) {
-    const text = stripAnsi(raw).trim()
+    const text = normalizeLogLine(raw)
     if (!text) continue
     if (/^Import times for custom nodes:/i.test(text)) {
       inImportTimes = true
@@ -60,17 +84,36 @@ function collectLoadedPacks(messages: string[]): Set<string> {
       continue
     }
     if (!inImportTimes) continue
-    const m = text.match(IMPORT_TIME_LINE)
+    const m = text.match(IMPORT_TIME_ROW)
     if (!m) {
       // The block is over. A non-time line after it (e.g. the next boot
       // section) must not be read as another loaded pack.
       inImportTimes = false
       continue
     }
-    const pack = packFromCustomNodesPath(m[1])
+    // A failed row stays inside the block: 0.50 logs can print a failure
+    // between successful rows, and stopping here would hide every later load.
+    if (m[2]) continue
+    const pack = packFromCustomNodesPath(m[3])
     if (pack) loaded.add(pack)
   }
   return loaded
+}
+
+interface CannotImportLine {
+  target: string
+  reason: string
+}
+
+/** Parse the `Cannot import <path/module> ...: <reason>` variants. */
+function parseCannotImport(text: string): CannotImportLine | null {
+  const withModule = text.match(/^Cannot import\s+(.+?)\s+module for custom nodes:?\s*(.*)$/i)
+  if (withModule) return { target: withModule[1], reason: withModule[2].trim() }
+  const withShortModule = text.match(/^Cannot import\s+(.+?)\s+module:?\s*(.*)$/i)
+  if (withShortModule) return { target: withShortModule[1], reason: withShortModule[2].trim() }
+  const plain = text.match(/^Cannot import\s+(.+):\s*(.*)$/i)
+  if (plain) return { target: plain[1], reason: plain[2].trim() }
+  return null
 }
 
 /** Parse recent instance-log lines for custom-node import failures. */
@@ -107,8 +150,23 @@ export function parseStartupIssues(
     rec.optionalModules = [...new Set([...(rec.optionalModules || []), module])]
   }
 
+  /**
+   * Optional classification is intentionally strict: known platform-optional
+   * accelerators always qualify, while wording hints only qualify when the
+   * pack is proven loaded by the import-times block. A failed pack's only
+   * missing module must never disappear as "optional".
+   */
+  const isOptionalModule = (module: string, pack: string, line: string): boolean => {
+    if (OPTIONAL_MODULES.has(module)) return true
+    return OPTIONAL_NODE_HINT.test(line) && loadedPacks.has(pack)
+  }
+
+  const addMissingModule = (rec: InstanceStartupIssue, module: string): void => {
+    if (!rec.missingModules.includes(module)) rec.missingModules.push(module)
+  }
+
   for (const raw of messages) {
-    const text = stripAnsi(raw).trim()
+    const text = normalizeLogLine(raw)
     if (!text) continue
 
     // A new Import-times/prestartup section is a fresh attribution boundary.
@@ -147,36 +205,44 @@ export function parseStartupIssues(
       failureContext = true
       continue
     }
-    const cannot = text.match(/Cannot import\s+(.+?)\s+module for custom nodes:?\s*(.*)$/i)
+
+    const cannot = parseCannotImport(text)
     if (cannot) {
-      const pack: string = packFromCustomNodesPath(cannot[1]) || lastPack || 'unknown'
-      ensure(pack, cannot[2].trim() || 'Import failed')
+      const pack: string = packFromCustomNodesPath(cannot.target) || lastPack || 'unknown'
+      const reason = cannot.reason || 'Import failed'
+      const rec = ensure(pack, reason)
       lastPack = pack
       failureContext = true
+      // `Cannot import ...: No module named 'x'` must keep the module name so
+      // the UI can offer a dependency install action.
+      const missingFromReason = cannot.reason.match(NO_MODULE_RE)
+      if (missingFromReason) {
+        const module = missingFromReason[1]
+        if (isOptionalModule(module, pack, text)) markOptional(rec, module)
+        else addMissingModule(rec, module)
+      }
       continue
     }
+
     if (/Nodes have been temporarily disabled due to the error/i.test(text)) {
       ensure(lastPack || 'unknown', 'Dependency install or init failed at runtime')
       failureContext = true
       continue
     }
 
-    const missing = text.match(/No module named '([^']+)'/)
+    const missing = text.match(NO_MODULE_RE)
     if (missing && lastPack) {
       const module = missing[1]
-      const optionalHint = OPTIONAL_NODE_HINT.test(text)
       // `OPTIONAL_MODULES` covers accelerators that cannot exist on this
       // platform even when the pack itself failed for another reason.
-      // Loaded packs are handled by the import-times cross-check below, so
-      // there is exactly one authority for "the pack actually imported".
-      const optional = OPTIONAL_MODULES.has(module) || optionalHint
-      if (optional) {
+      // Other hints require the pack to be independently known loaded.
+      if (isOptionalModule(module, lastPack, text)) {
         // No summary: if the pack also has a real failure, the existing
         // "Missing dependency" summary must win over this optional note.
         markOptional(ensure(lastPack), module)
       } else if (failureContext) {
         const rec = ensure(lastPack, 'Missing dependency')
-        if (!rec.missingModules.includes(module)) rec.missingModules.push(module)
+        addMissingModule(rec, module)
       }
     }
   }

@@ -13,6 +13,7 @@ import {
   writeSync
 } from 'fs'
 import { basename, extname } from 'path'
+import { randomBytes } from 'crypto'
 import { deflateRawSync, crc32 } from 'zlib'
 
 export interface ZipEntry {
@@ -39,16 +40,25 @@ function dosDateTime(date = new Date()): { time: number; date: number } {
   return { time, date: d }
 }
 
-function prepare(entry: ZipEntry): PreparedEntry {
+function sanitizeZipEntryName(raw: string): string {
+  const unified = String(raw ?? '').replace(/\\/g, '/')
+  let name = basename(unified)
+  // eslint-disable-next-line no-control-regex -- strip control characters from entry names
+  name = name.replace(/[\x00-\x1f\x7f]/g, '_')
+  name = name.trim().replace(/[. ]+$/g, '')
+  if (!name || name === '.' || name === '..' || /^\.+$/.test(name)) name = 'file'
+  return name
+}
+
+function prepare(entry: ZipEntry, name: string): PreparedEntry {
   let data: Buffer
   if (entry.path) {
     data = readFileSync(entry.path)
   } else if (entry.content != null) {
     data = Buffer.from(entry.content, 'utf-8')
   } else {
-    throw new Error(`Zip entry ${entry.name} has neither path nor content`)
+    throw new Error(`Zip entry ${name} has neither path nor content`)
   }
-  const name = basename(entry.name).replace(/[\\/]/g, '_')
   const crc = crc32(data) >>> 0
   const deflated = deflateRawSync(data)
   // Only use deflate when it actually shrinks the payload.
@@ -56,6 +66,17 @@ function prepare(entry: ZipEntry): PreparedEntry {
     return { name, data, crc, method: 8, compressed: deflated }
   }
   return { name, data, crc, method: 0, compressed: data }
+}
+
+function writeAllSync(fd: number, data: Buffer): void {
+  let offset = 0
+  while (offset < data.length) {
+    const written = writeSync(fd, data, offset, data.length - offset)
+    if (!Number.isFinite(written) || written <= 0) {
+      throw new Error('Failed to write zip archive')
+    }
+    offset += written
+  }
 }
 
 /**
@@ -68,7 +89,8 @@ function prepare(entry: ZipEntry): PreparedEntry {
 export function writeZip(outPath: string, entries: ZipEntry[]): string {
   if (!entries.length) throw new Error('Cannot create an empty zip')
   if (entries.length > 0xffff) throw new Error('Too many entries for a classic zip (max 65535)')
-  const prepared = entries.map(prepare)
+  const names = uniqueZipNames(entries.map((e) => String(e.name ?? '')))
+  const prepared = entries.map((entry, index) => prepare(entry, names[index]))
   let totalData = 0
   for (const e of prepared) {
     totalData += e.data.length
@@ -89,6 +111,9 @@ export function writeZip(outPath: string, entries: ZipEntry[]): string {
 
   for (const e of prepared) {
     const nameBuf = Buffer.from(e.name, 'utf-8')
+    if (nameBuf.length > 0xffff) {
+      throw new Error(`Entry name too long (max 65535 bytes): ${e.name.slice(0, 80)}`)
+    }
     const local = Buffer.alloc(30 + nameBuf.length)
     local.writeUInt32LE(0x04034b50, 0) // local file header signature
     local.writeUInt16LE(20, 4) // version needed
@@ -142,11 +167,11 @@ export function writeZip(outPath: string, entries: ZipEntry[]): string {
   // 0.2.0: atomic archive write. A crash/full disk must not leave a truncated
   // `.zip` that looks like a finished export.
   const data = Buffer.concat([...locals, centralBuf, eocd])
-  const tmp = `${outPath}.tmp-${process.pid}-${Date.now()}`
+  const tmp = `${outPath}.tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}`
   let fd: number | undefined
   try {
     fd = openSync(tmp, 'w')
-    writeSync(fd, data)
+    writeAllSync(fd, data)
     fsyncSync(fd)
     closeSync(fd)
     fd = undefined
@@ -169,15 +194,27 @@ export function writeZip(outPath: string, entries: ZipEntry[]): string {
 
 /** Make duplicate basenames unique while preserving the extension. */
 export function uniqueZipNames(names: string[]): string[] {
-  const used = new Map<string, number>()
-  return names.map((raw) => {
-    const name = basename(raw)
-    const count = used.get(name.toLowerCase()) || 0
-    used.set(name.toLowerCase(), count + 1)
-    if (count === 0) return name
+  const sanitized = names.map((raw) => sanitizeZipEntryName(raw))
+  // Reserve every sanitized original so a generated `a (1).txt` never steals
+  // the name of a later original `a (1).txt` already in the list.
+  const reserved = new Set(sanitized.map((name) => name.toLowerCase()))
+  const used = new Set<string>()
+  return sanitized.map((name) => {
+    const key = name.toLowerCase()
+    if (!used.has(key)) {
+      used.add(key)
+      return name
+    }
     const ext = extname(name)
-    const stem = ext ? name.slice(0, -ext.length) : name
-    return `${stem} (${count})${ext}`
+    const stem = ext && ext.length < name.length ? name.slice(0, -ext.length) : name
+    let counter = 1
+    let candidate = `${stem} (${counter})${ext}`
+    while (used.has(candidate.toLowerCase()) || reserved.has(candidate.toLowerCase())) {
+      counter += 1
+      candidate = `${stem} (${counter})${ext}`
+    }
+    used.add(candidate.toLowerCase())
+    return candidate
   })
 }
 

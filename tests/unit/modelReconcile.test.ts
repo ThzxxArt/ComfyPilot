@@ -68,7 +68,7 @@ describe('ModelService.reconcile (0.1.10)', () => {
     vi.unstubAllGlobals()
   })
 
-  it('prefers /experiment/models and reports diffs with directory + extensions', async () => {
+  it('prefers /api/experiment/models and reports diffs with directory + extensions', async () => {
     const { modelService } = await import('../../src/main/services/model')
     const db = await import('../../src/main/services/db')
     // Seed the local index through the mocked mutable store.
@@ -81,12 +81,12 @@ describe('ModelService.reconcile (0.1.10)', () => {
     ]
     ;(db as any).listModels = () => local
 
-    routes.set('/experiment/models/checkpoints', () =>
+    routes.set('/api/experiment/models/checkpoints', () =>
       json([{ name: 'a.safetensors' }, { name: 'b.safetensors' }])
     )
-    routes.set('/experiment/models/diffusion_models', () => json([{ name: 'd.safetensors' }]))
-    routes.set('/experiment/models/clip', () => json([{ name: 't.safetensors' }]))
-    routes.set('/experiment/models', () =>
+    routes.set('/api/experiment/models/diffusion_models', () => json([{ name: 'd.safetensors' }]))
+    routes.set('/api/experiment/models/clip', () => json([{ name: 't.safetensors' }]))
+    routes.set('/api/experiment/models', () =>
       json([
         {
           name: 'checkpoints',
@@ -116,21 +116,40 @@ describe('ModelService.reconcile (0.1.10)', () => {
     expect((byFolder.get('diffusion_models') as any).extraLocally).toEqual(['f.safetensors'])
     // Directory not covered by scan roots.
     expect(result.uncoveredRoots).toEqual(['D:/shared/models/checkpoints'])
+    // ComfyUI 0.50: every REST call must carry the /api prefix.
+    const paths = fetchMock.mock.calls.map((c) => new URL(String(c[0])).pathname)
+    expect(paths.length).toBeGreaterThan(0)
+    expect(paths.every((p) => p.startsWith('/api/'))).toBe(true)
+    expect(paths).toContain('/api/experiment/models')
   })
 
-  it('falls back to /models + /models/<folder> when experiment routes 404', async () => {
+  it('falls back to /api/models + /api/models/<folder> when experiment routes 404', async () => {
     const { modelService } = await import('../../src/main/services/model')
     const db = await import('../../src/main/services/db')
     ;(db as any).listModels = () => [modelRecord('x.safetensors', 'loras')]
 
-    routes.set('/models/loras', () => json(['x.safetensors', 'y.safetensors']))
-    routes.set('/models', () => json(['loras']))
+    routes.set('/api/models/loras', () => json(['x.safetensors', 'y.safetensors']))
+    routes.set('/api/models', () => json(['loras']))
 
     const result = await modelService.reconcile('inst-1')
     expect(result.source).toBe('legacy')
     const loras = result.folders.find((f: any) => f.folder === 'loras')
     expect(loras?.missingLocally).toEqual(['y.safetensors'])
     expect(loras?.instanceFolders).toEqual([])
+    const paths = fetchMock.mock.calls.map((c) => new URL(String(c[0])).pathname)
+    expect(paths.every((p) => p.startsWith('/api/'))).toBe(true)
+    expect(paths).toContain('/api/models')
+  })
+
+  it('does not fall back to unprefixed legacy routes', async () => {
+    const { modelService } = await import('../../src/main/services/model')
+    routes.set('/experiment/models', () => json([]))
+    routes.set('/models', () => json(['loras']))
+    const result = await modelService.reconcile('inst-1')
+    expect(result.ok).toBe(false)
+    expect(result.source).toBe('none')
+    const paths = fetchMock.mock.calls.map((c) => new URL(String(c[0])).pathname)
+    expect(paths.every((p) => p.startsWith('/api/'))).toBe(true)
   })
 
   it('reports ok:false when no listing endpoint answers', async () => {

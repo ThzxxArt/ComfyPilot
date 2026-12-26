@@ -269,6 +269,15 @@ export function assertApprovedVenvPath(venvPath: string, instanceRoot?: string):
   if (hasParentHop(venvPath)) throw new Error('venvPath must not contain parent-directory hops')
   if (pathCapabilities.covers(venvPath, 'write')) return
   if (isPathInsideInstance(venvPath)) return
+  // A venv explicitly stored on an instance is its own approved venv (it may
+  // live beside the instance rather than inside it).
+  if (
+    loadInstanceConfigs().some(
+      (c) => c.venvPath && normalizeForCompare(c.venvPath) === normalizeForCompare(venvPath)
+    )
+  ) {
+    return
+  }
   if (instanceRoot && resolveInsideAnyRoot(venvPath, [instanceRoot, dirname(instanceRoot)])) return
   throw new Error('venvPath must be inside the instance or chosen with the picker')
 }

@@ -329,4 +329,188 @@ describe('useComfyUpdate state (0.1.11)', () => {
     await expect(api.repairEnv('inst-1')).rejects.toMatchObject({ code: 'OP_BUSY' })
     expect(api.progress.value?.runId).toBe('op-live')
   })
+
+  it('covers detail/step translation fallbacks and truncates very long node logs', async () => {
+    const mod = await import('@/composables/useComfyUpdate')
+    const api = mod.useComfyUpdate()
+    const t = ((k: string) => k) as (key: string) => string
+    expect(mod.updateDetailOf(t, { detail: 'raw' })).toBe('raw')
+    expect(mod.updateDetailOf(t, { detailKey: 'x', detail: 'raw' })).toBe('x')
+    expect(mod.updateDetailOf(t, { detailKey: 'x', detail: 'raw', detailParams: { n: 1 } })).toBe(
+      'x'
+    )
+    // A missing detailKey translation falls back to the raw detail.
+    expect(
+      mod.updateDetailOf(
+        (() => {
+          throw new Error('missing')
+        }) as never,
+        { detailKey: 'missing', detail: 'raw' }
+      )
+    ).toBe('raw')
+    // Placeholder output with no detail falls back to the message; with detail
+    // and unresolved placeholder it uses the raw detail instead.
+    const placeholder = ((k: string) => `${k} {x}`) as never
+    expect(mod.updateDetailOf(placeholder, { detailKey: 'k' })).toBe('k {x}')
+    expect(mod.updateDetailOf(placeholder, { detailKey: 'k', detail: 'fallback' })).toBe('fallback')
+    expect(
+      mod.updateDetailOf(placeholder, {
+        detailKey: 'k',
+        detail: 'fallback-with-params',
+        detailParams: { x: '1' }
+      })
+    ).toBe('fallback-with-params')
+    expect(mod.updateStepTitle(t, 'unknown-step' as never)).toBe('unknown-step')
+    expect(
+      mod.updateStepTitle(t, {
+        id: 'nope',
+        title: 'Title',
+        status: 'running',
+        detail: '',
+        log: []
+      } as never)
+    ).toBe('Title')
+
+    api.selectNodeOpInstance('long')
+    api.updatingComfy.value = true
+    api.updatingInstanceId.value = 'other-instance'
+    fire('event:comfy-update', {
+      runId: 'u2',
+      instanceId: 'inst-x',
+      status: 'done',
+      step: 'done',
+      steps: [],
+      message: '',
+      percent: 100
+    })
+    expect(api.updatingComfy.value).toBe(false)
+    expect(api.updatingInstanceId.value).toBe('other-instance')
+
+    for (let i = 0; i < 3001; i++) {
+      fire('event:node-op-log', { instanceId: 'long', line: `line-${i}`, ts: i })
+    }
+    expect(api.nodeOpLogs.value).toHaveLength(3000)
+    expect(api.nodeOpLogs.value[0].line).toBe('line-1')
+  })
+
+  it('clears updating/repairing flags when a terminal progress event arrives', async () => {
+    const mod = await import('@/composables/useComfyUpdate')
+    const api = mod.useComfyUpdate()
+    api.updatingComfy.value = true
+    api.updatingInstanceId.value = 'inst-1'
+    fire('event:comfy-update', {
+      runId: 'u1',
+      instanceId: 'inst-1',
+      status: 'running',
+      step: 'fetch',
+      steps: [],
+      message: '',
+      percent: 20
+    })
+    expect(api.updatingComfy.value).toBe(true)
+    expect(api.progressFinished.value).toBe(false)
+    fire('event:comfy-update', {
+      runId: 'u1',
+      instanceId: 'inst-1',
+      status: 'interrupted',
+      step: 'done',
+      steps: [],
+      message: 'interrupted',
+      percent: 20
+    })
+    expect(api.progressFinished.value).toBe(true)
+    expect(api.updatingComfy.value).toBe(false)
+    expect(api.updatingInstanceId.value).toBeNull()
+
+    api.repairing.value = true
+    fire('event:repair', {
+      runId: 'rep1',
+      instanceId: 'inst-1',
+      status: 'running',
+      step: 'venv',
+      steps: [],
+      message: '',
+      percent: 1
+    })
+    expect(api.repairing.value).toBe(true)
+    fire('event:repair', {
+      runId: 'rep1',
+      instanceId: 'inst-1',
+      status: 'failed',
+      step: 'done',
+      steps: [],
+      message: 'boom',
+      error: 'boom',
+      percent: 1
+    })
+    expect(api.repairing.value).toBe(false)
+    expect(api.updating.value).toBe(false)
+  })
+
+  it('ignores late batch events and old-run logs from a previous run', async () => {
+    const mod = await import('@/composables/useComfyUpdate')
+    const api = mod.useComfyUpdate()
+    api.selectNodeOpInstance('inst-1')
+    fire('event:node-batch', {
+      batchId: 'b1',
+      phase: 'start',
+      index: 0,
+      total: 1,
+      instanceId: 'inst-1',
+      ts: 1
+    })
+    fire('event:node-batch', {
+      batchId: 'b1',
+      phase: 'pack-start',
+      index: 1,
+      total: 1,
+      packName: 'A',
+      instanceId: 'inst-1',
+      ts: 2
+    })
+    // A second batch starts; late events from b1 must not overwrite it.
+    fire('event:node-batch', {
+      batchId: 'b2',
+      phase: 'start',
+      index: 0,
+      total: 2,
+      instanceId: 'inst-1',
+      ts: 3
+    })
+    fire('event:node-batch', {
+      batchId: 'b1',
+      phase: 'batch-done',
+      index: 0,
+      total: 1,
+      instanceId: 'inst-1',
+      summary: { ok: 1, fail: 0, skip: 0 },
+      ts: 4
+    })
+    expect(api.nodeBatchActive.value).toBe(true)
+    expect(api.nodeBatch.value?.batchId).toBe('b2')
+
+    fire('event:node-op', {
+      runId: 'run-new',
+      instanceId: 'inst-1',
+      status: 'running',
+      step: 'download',
+      steps: [],
+      message: '',
+      percent: 5
+    })
+    fire('event:node-op-log', {
+      runId: 'run-old',
+      instanceId: 'inst-1',
+      line: 'stale old line',
+      ts: 1
+    })
+    expect(api.nodeOpLogs.value.some((l) => l.line === 'stale old line')).toBe(false)
+    fire('event:node-op-log', {
+      runId: 'run-new',
+      instanceId: 'inst-1',
+      line: 'fresh line',
+      ts: 2
+    })
+    expect(api.nodeOpLogs.value.some((l) => l.line === 'fresh line')).toBe(true)
+  })
 })

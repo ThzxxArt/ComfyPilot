@@ -98,6 +98,17 @@ export function renderLaunchProfile(profile?: LaunchProfile): string[] {
   if (p.forceNonBlocking) args.push('--force-non-blocking')
   if (typeof p.cacheRam === 'number' && p.cacheRam >= 0) {
     args.push('--cache-ram', String(p.cacheRam))
+    // 0.2.7: ComfyUI 0.48+ accepts an optional second/inactive threshold.
+    if (typeof p.cacheRamInactive === 'number' && p.cacheRamInactive >= 0) {
+      args.push(String(p.cacheRamInactive))
+    }
+  }
+  if (
+    typeof p.maxConcurrentWorkflows === 'number' &&
+    Number.isFinite(p.maxConcurrentWorkflows) &&
+    p.maxConcurrentWorkflows >= 1
+  ) {
+    args.push('--max-concurrent-workflows', String(Math.floor(p.maxConcurrentWorkflows)))
   }
   if (p.cudaDevice) args.push('--cuda-device', p.cudaDevice)
   if (p.disablePinnedMemory) args.push('--disable-pinned-memory')
@@ -243,6 +254,8 @@ interface CatalogEntry {
   flag: string
   /** Only exists in recent ComfyUI builds. */
   recent?: boolean
+  /** First version confirmed to support this recent flag (defaults to 0.39.0). */
+  since?: string
   /** Removed/obsolete upstream — accepted only as a loud warning. */
   deprecated?: boolean
 }
@@ -293,6 +306,7 @@ const CATALOG: CatalogEntry[] = [
   { flag: '--preview-method' },
   { flag: '--preview-size' },
   { flag: '--cache-ram', recent: true },
+  { flag: '--max-concurrent-workflows', recent: true, since: '0.48.0' },
   { flag: '--cache-classic' },
   { flag: '--cache-lru' },
   { flag: '--cache-none' },
@@ -384,6 +398,13 @@ export function staticLaunchFlags(): string[] {
  */
 export const RECENT_FLAGS_SINCE = '0.39.0'
 
+function splitFlagToken(arg: string): { flag: string; inline?: string } | null {
+  if (!arg.startsWith('--')) return null
+  const eq = arg.indexOf('=')
+  if (eq > 2) return { flag: arg.slice(0, eq), inline: arg.slice(eq + 1) }
+  return { flag: arg }
+}
+
 export interface WarnLaunchArgsOptions {
   /** Running instance version (from capability probing), when known. */
   version?: string
@@ -407,37 +428,41 @@ export function warnLaunchArgs(args: string[], opts?: WarnLaunchArgsOptions): La
   const out: LaunchArgWarning[] = []
   const seen = new Set<string>()
   const version = String(opts?.version || '').trim()
-  // true: confirmed supported here; false: confirmed older; undefined: unknown.
-  const recentSupported = version ? versionAtLeast(version, RECENT_FLAGS_SINCE) : undefined
   const supported = opts?.supportedFlags ? new Set(opts.supportedFlags) : null
-  for (const a of args) {
-    if (!a.startsWith('--') || seen.has(a)) continue
-    seen.add(a)
+  for (const rawArg of args) {
+    const parts = splitFlagToken(rawArg)
+    if (!parts) continue
+    const flag = parts.flag
+    if (seen.has(flag)) continue
+    seen.add(flag)
     // The build's own cli_args.py is the strongest evidence: the flag exists
     // in the code that will parse this argv, so no version guess applies.
-    if (supported?.has(a)) continue
-    const entry = CATALOG_MAP.get(a)
+    if (supported?.has(flag)) continue
+    const entry = CATALOG_MAP.get(flag)
     if (!entry) {
-      out.push({ code: 'unknown-flag', flag: a, level: 'warning' })
+      out.push({ code: 'unknown-flag', flag, level: 'warning' })
       continue
     }
     if (entry.deprecated) {
-      out.push({ code: 'deprecated-flag', flag: a, level: 'warning' })
+      out.push({ code: 'deprecated-flag', flag, level: 'warning' })
       continue
     }
     if (entry.recent) {
-      // Confirmed-supported version: silence the advisory entirely.
-      if (recentSupported === true) continue
+      // Each recent flag carries the release where we verified it. A single
+      // global threshold (pre-0.2.7) misreported 0.48 flags as 0.39 flags.
+      const since = entry.since || RECENT_FLAGS_SINCE
+      const flagSupported = version ? versionAtLeast(version, since) : undefined
+      if (flagSupported === true) continue
       out.push({
         code: 'recent-flag',
-        flag: a,
-        level: recentSupported === false ? 'warning' : 'info'
+        flag,
+        level: flagSupported === false ? 'warning' : 'info'
       })
     }
   }
   // Duplicate --listen is legal (last wins) but almost always a mistake when
   // it comes from free text on top of the template/config value.
-  const listenCount = args.filter((a) => a === '--listen').length
+  const listenCount = args.filter((a) => splitFlagToken(a)?.flag === '--listen').length
   if (listenCount > 1) {
     out.push({ code: 'duplicate-listen', flag: '--listen', level: 'warning' })
   }
@@ -450,7 +475,14 @@ export function warnLaunchArgs(args: string[], opts?: WarnLaunchArgsOptions): La
  */
 export function validateLaunchArgs(args: string[]): LaunchArgValidationError[] {
   const errors: LaunchArgValidationError[] = []
-  const has = (flag: string): boolean => args.includes(flag)
+  const occurrences: Array<{ flag: string; index: number; inline?: string }> = []
+  for (let i = 0; i < args.length; i++) {
+    const parts = splitFlagToken(args[i])
+    if (parts) occurrences.push({ ...parts, index: i })
+  }
+  const counts = new Map<string, number>()
+  for (const o of occurrences) counts.set(o.flag, (counts.get(o.flag) || 0) + 1)
+  const has = (flag: string): boolean => (counts.get(flag) || 0) > 0
   const countFlags = (flags: string[]): number => flags.filter((f) => has(f)).length
 
   if (countFlags(VRAM_FLAGS) > 1) errors.push({ code: 'vram-conflict' })
@@ -479,59 +511,72 @@ export function validateLaunchArgs(args: string[]): LaunchArgValidationError[] {
     errors.push({ code: 'manager-conflict' })
   }
 
-  const numeric: Array<[string, number, number]> = [
+  const numeric: Array<[string, number, number, boolean]> = [
     // Bounds intentionally loose — match ComfyUI's types (int/float) instead of
     // inventing policy limits that would hard-block legitimate values.
-    ['--reserve-vram', 0, 4096],
-    ['--vram-headroom', 0, 4096],
-    ['--max-upload-size', 0.01, 1000000],
-    ['--preview-size', 1, 8192],
-    ['--cache-lru', 0, 1000000],
-    ['--port', 1, 65535],
-    ['--default-device', 0, 31]
+    ['--reserve-vram', 0, 4096, false],
+    ['--vram-headroom', 0, 4096, false],
+    ['--max-upload-size', 0.01, 1000000, false],
+    ['--preview-size', 1, 8192, true],
+    ['--cache-lru', 0, 1000000, true],
+    ['--port', 1, 65535, true],
+    ['--default-device', 0, 31, true],
+    ['--max-concurrent-workflows', 1, 100000, true]
   ]
-  // Check EVERY occurrence: a user can append a second (possibly bare) flag in
-  // extraArgs, and indexOf-only let the first valid value mask it.
-  for (const [flag, min, max] of numeric) {
-    for (let i = 0; i < args.length; i++) {
-      if (args[i] !== flag) continue
-      const raw = args[i + 1]
-      const value = Number(raw)
-      if (
-        raw == null ||
-        raw === '' ||
-        raw.startsWith('--') ||
-        !Number.isFinite(value) ||
-        value < min ||
-        value > max
-      ) {
-        errors.push({ code: 'invalid-number', flag })
-      }
+  const numericMap = new Map(numeric.map((spec) => [spec[0], spec]))
+  // Check EVERY occurrence, including --flag=value form: a user can append a
+  // second (possibly bare or malformed) flag in extraArgs.
+  for (const o of occurrences) {
+    const spec = numericMap.get(o.flag)
+    if (!spec) continue
+    const [, min, max, integer] = spec
+    let raw: string | undefined
+    if (o.inline !== undefined) raw = o.inline
+    else {
+      const next = args[o.index + 1]
+      if (next !== undefined && !next.startsWith('--')) raw = next
+    }
+    const value = raw == null || raw === '' ? NaN : Number(raw)
+    if (
+      raw == null ||
+      raw === '' ||
+      raw.startsWith('--') ||
+      !Number.isFinite(value) ||
+      value < min ||
+      value > max ||
+      (integer && !Number.isInteger(value))
+    ) {
+      errors.push({ code: 'invalid-number', flag: o.flag })
     }
   }
   // --cuda-device takes 'all' or a comma-separated id list.
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] !== '--cuda-device') continue
-    const raw = args[i + 1]
+  for (const o of occurrences) {
+    if (o.flag !== '--cuda-device') continue
+    const raw = o.inline !== undefined ? o.inline : args[o.index + 1]
     if (!raw || !/^(all|\d+(,\d+)*)$/i.test(raw)) {
       errors.push({ code: 'invalid-number', flag: '--cuda-device' })
     }
   }
-  // --cache-ram accepts zero to two GB values (nargs='*').
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] !== '--cache-ram') continue
-    let j = i + 1
-    let count = 0
-    while (j < args.length && !args[j].startsWith('--') && count < 3) {
-      const v = Number(args[j])
-      if (!Number.isFinite(v) || v < 0) {
-        errors.push({ code: 'invalid-number', flag: '--cache-ram' })
-        break
-      }
-      count += 1
+  // --cache-ram accepts zero to two GB values (nargs='*'); no 3rd value.
+  for (const o of occurrences) {
+    if (o.flag !== '--cache-ram') continue
+    const vals: string[] = []
+    let invalid = false
+    if (o.inline !== undefined) {
+      if (o.inline.trim() === '') invalid = true
+      else vals.push(o.inline)
+    }
+    let j = o.index + 1
+    while (j < args.length && !args[j].startsWith('--')) {
+      vals.push(args[j])
       j += 1
     }
-    if (count > 2) errors.push({ code: 'invalid-number', flag: '--cache-ram' })
+    for (const raw of vals) {
+      const v = Number(raw)
+      if (raw.trim() === '' || !Number.isFinite(v) || v < 0) invalid = true
+    }
+    if (vals.length > 2) invalid = true
+    if (invalid) errors.push({ code: 'invalid-number', flag: '--cache-ram' })
   }
 
   return errors

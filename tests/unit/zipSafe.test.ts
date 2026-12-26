@@ -27,6 +27,14 @@ describe('findZipSlipEntry', () => {
     expect(findZipSlipEntry(['a\u0000b'])).toBeTruthy()
   })
 
+  it('flags leading/trailing whitespace and control characters', () => {
+    expect(findZipSlipEntry([' leading.txt'])).toBeTruthy()
+    expect(findZipSlipEntry(['trailing.txt '])).toBeTruthy()
+    expect(findZipSlipEntry(['bad\nname.txt'])).toBeTruthy()
+    expect(findZipSlipEntry(['bad\tname.txt'])).toBeTruthy()
+    expect(findZipSlipEntry(['dir with spaces/ok.txt'])).toBeNull()
+  })
+
   it('flags Win32 reserved device names', () => {
     expect(findZipSlipEntry(['NUL'])).toBeTruthy()
     expect(findZipSlipEntry(['CON.txt'])).toBeTruthy()

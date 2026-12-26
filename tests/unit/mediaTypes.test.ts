@@ -75,6 +75,11 @@ describe('classifyOutputType', () => {
       expect(classifyOutputType(`mesh${ext}`)).toBe('3d')
     }
     expect(classifyOutputType('SCENE.GLB')).toBe('3d')
+    // ComfyUI 0.47+ Gaussian splat outputs.
+    expect(classifyOutputType('splat.spz')).toBe('3d')
+    expect(classifyOutputType('cloud.splat')).toBe('3d')
+    expect(classifyOutputType('cloud.KSPLAT')).toBe('3d')
+    expect(isMediaServable('splat.spz')).toBe(false)
   })
 
   it('returns other for unknown or missing extensions', () => {

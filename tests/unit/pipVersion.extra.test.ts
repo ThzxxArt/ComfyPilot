@@ -107,18 +107,26 @@ describe('pipVersion extra branches', () => {
     expect(evaluateMarker('sys_platform in "lin"')).toBe(process.platform === 'linux')
     expect(evaluateMarker('sys_platform not in "win"')).toBe(process.platform !== 'win32')
     expect(evaluateMarker('python_version', { pythonVersion: '3.13.1' })).toBeNull()
-    expect(evaluateMarker('python_version == "3.13"', { pythonVersion: '3.13.1' })).toBe(false)
-    expect(evaluateMarker('python_version === "3.13.1"', { pythonVersion: '3.13.1' })).toBe(true)
+    // 0.2.7: python_version is MAJOR.MINOR (PEP 508); python_full_version is full.
+    expect(evaluateMarker('python_version == "3.13"', { pythonVersion: '3.13.1' })).toBe(true)
+    expect(evaluateMarker('python_version == "3.13.1"', { pythonVersion: '3.13.1' })).toBe(false)
+    expect(evaluateMarker('python_version === "3.13"', { pythonVersion: '3.13.1' })).toBe(true)
+    expect(evaluateMarker('python_full_version === "3.13.1"', { pythonVersion: '3.13.1' })).toBe(
+      true
+    )
     expect(evaluateMarker('python_version != "3.12"', { pythonVersion: '3.13.1' })).toBe(true)
     expect(evaluateMarker('python_version > "3.10"', { pythonVersion: '3.13.1' })).toBe(true)
-    expect(evaluateMarker('python_version >= "3.13.1"', { pythonVersion: '3.13.1' })).toBe(true)
-    expect(evaluateMarker('python_version <= "3.13"', { pythonVersion: '3.13.1' })).toBe(false)
+    expect(evaluateMarker('python_version >= "3.13.1"', { pythonVersion: '3.13.1' })).toBe(false)
+    expect(evaluateMarker('python_full_version >= "3.13.1"', { pythonVersion: '3.13.1' })).toBe(
+      true
+    )
+    expect(evaluateMarker('python_version <= "3.13"', { pythonVersion: '3.13.1' })).toBe(true)
     expect(evaluateMarker('python_version < "3.13"', { pythonVersion: '3.13.1' })).toBe(false)
     expect(evaluateMarker('python_version ~= "3.13.0"', { pythonVersion: '3.13.1' })).toBe(true)
     expect(evaluateMarker('python_version ~= "3.13.0"', { pythonVersion: '3.14.0' })).toBe(false)
     expect(evaluateMarker('os_name == "nt"', { osName: 'nt' })).toBe(true)
     expect(evaluateMarker('platform_system == "Linux"', { platformSystem: 'Linux' })).toBe(true)
-    expect(evaluateMarker('python_version == "3.13"', { pythonVersion: '' })).toBe(false)
+    expect(evaluateMarker('python_version == "3.13"', { pythonVersion: '' })).toBe(true)
   })
 
   it('satisfies every clause shape', () => {

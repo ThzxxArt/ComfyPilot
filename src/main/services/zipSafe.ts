@@ -1,7 +1,21 @@
 import { execFile } from 'child_process'
 import { promisify } from 'util'
-import { join, isAbsolute, normalize, resolve, sep } from 'path'
-import { existsSync, readdirSync, lstatSync, realpathSync, rmSync } from 'fs'
+import { join, isAbsolute, normalize, resolve, dirname, basename, sep } from 'path'
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync
+} from 'fs'
 import {
   isPathInside,
   isWinReservedName,
@@ -12,8 +26,10 @@ import {
 const execFileAsync = promisify(execFile)
 const EXEC = { timeout: 60000, windowsHide: true, maxBuffer: 20 * 1024 * 1024 } as const
 
-/** List zip entry names without extracting. */
-export async function listZipEntries(zipPath: string): Promise<string[]> {
+export const MAX_ZIP_ENTRIES = 50_000
+export const MAX_ZIP_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
+
+async function listZipEntriesRaw(zipPath: string): Promise<string[]> {
   if (process.platform === 'win32') {
     const ps = [
       'Add-Type -AssemblyName System.IO.Compression.FileSystem',
@@ -22,31 +38,32 @@ export async function listZipEntries(zipPath: string): Promise<string[]> {
       '$z.Dispose()'
     ].join(';')
     const { stdout } = await execFileAsync('powershell', ['-NoProfile', '-Command', ps], EXEC)
-    return stdout
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean)
+    return stdout.split(/\r?\n/).filter((s) => s.length > 0)
   }
   try {
     const { stdout } = await execFileAsync('unzip', ['-Z1', zipPath], EXEC)
-    return stdout
-      .split(/\n/)
-      .map((s) => s.trim())
-      .filter(Boolean)
+    return stdout.split(/\r?\n/).filter((s) => s.length > 0)
   } catch {
     const { stdout } = await execFileAsync('zipinfo', ['-1', zipPath], EXEC)
-    return stdout
-      .split(/\n/)
-      .map((s) => s.trim())
-      .filter(Boolean)
+    return stdout.split(/\r?\n/).filter((s) => s.length > 0)
   }
+}
+
+/** List zip entry names without extracting. */
+export async function listZipEntries(zipPath: string): Promise<string[]> {
+  const raw = await listZipEntriesRaw(zipPath)
+  return raw.map((s) => s.trim()).filter(Boolean)
 }
 
 /** Returns null if safe, otherwise the offending entry. */
 export function findZipSlipEntry(entries: string[]): string | null {
   for (const entry of entries) {
     if (!entry) continue
-    if (entry.includes('\0')) return entry
+    // eslint-disable-next-line no-control-regex -- NUL/control characters must be rejected
+    if (/[\x00-\x1f\x7f]/.test(entry)) return entry
+    // Leading/trailing whitespace is ambiguous across unzip tools/Windows,
+    // so reject it instead of silently extracting a different name.
+    if (entry !== entry.trim()) return entry
     if (isAbsolute(entry)) return entry
     if (/^[a-zA-Z]:/.test(entry)) return entry
     // Raw parent hops including `.. ` / `..` / `../`
@@ -69,32 +86,252 @@ export function findZipSlipEntry(entries: string[]): string | null {
   return null
 }
 
+/**
+ * Best-effort ZIP32 central-directory probe for entry count + declared total
+ * uncompressed size. Used only as a conservative bomb guard; unparseable
+ * archives (ZIP64, mocks, non-zip test fixtures) fall back to the external
+ * listing checks rather than failing open on the path checks.
+ */
+function inspectZipCentralDirectory(
+  zipPath: string
+): { entries: number; totalBytes: number } | null {
+  let fd: number | undefined
+  try {
+    fd = openSync(zipPath, 'r')
+    const fileSize = fstatSync(fd).size
+    if (fileSize < 22) return null
+    const tailLen = Math.min(fileSize, 22 + 0xffff)
+    const tail = Buffer.alloc(tailLen)
+    readSync(fd, tail, 0, tailLen, fileSize - tailLen)
+    let eocd = -1
+    for (let i = tail.length - 22; i >= 0; i--) {
+      if (tail.readUInt32LE(i) === 0x06054b50) {
+        eocd = i
+        break
+      }
+    }
+    if (eocd < 0) return null
+    const entries = tail.readUInt16LE(eocd + 10)
+    const cdSize = tail.readUInt32LE(eocd + 12)
+    const cdOffset = tail.readUInt32LE(eocd + 16)
+    if (entries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) return null
+    if (cdOffset + cdSize > fileSize || cdSize > 64 * 1024 * 1024) return null
+    const cd = Buffer.alloc(cdSize)
+    if (cdSize > 0) readSync(fd, cd, 0, cdSize, cdOffset)
+    let pos = 0
+    let count = 0
+    let totalBytes = 0
+    while (pos + 46 <= cd.length && cd.readUInt32LE(pos) === 0x02014b50) {
+      const nameLen = cd.readUInt16LE(pos + 28)
+      const extraLen = cd.readUInt16LE(pos + 30)
+      const commentLen = cd.readUInt16LE(pos + 32)
+      const uncompressed = cd.readUInt32LE(pos + 24)
+      if (uncompressed === 0xffffffff) return null
+      totalBytes += uncompressed
+      count += 1
+      if (totalBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+        return { entries: Math.max(entries, count), totalBytes }
+      }
+      pos += 46 + nameLen + extraLen + commentLen
+    }
+    return { entries: Math.max(entries, count), totalBytes }
+  } catch {
+    return null
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
 export async function assertZipSafe(zipPath: string): Promise<void> {
-  const entries = await listZipEntries(zipPath)
+  const entries = await listZipEntriesRaw(zipPath)
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new Error(`Zip-slip blocked (too many entries: ${entries.length})`)
+  }
   const bad = findZipSlipEntry(entries)
   if (bad) {
     throw new Error(`Zip-slip blocked (entry: ${bad.slice(0, 120)})`)
   }
+  const stats = inspectZipCentralDirectory(zipPath)
+  if (stats) {
+    if (stats.entries > MAX_ZIP_ENTRIES) {
+      throw new Error(`Zip-slip blocked (too many entries: ${stats.entries})`)
+    }
+    if (stats.totalBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      throw new Error('Zip-slip blocked (uncompressed size too large)')
+    }
+  }
 }
 
-/** Extract after validating every entry; post-check tree containment. */
+function isMissingPathError(e: unknown): boolean {
+  const err = e as NodeJS.ErrnoException | undefined
+  return (
+    err?.code === 'ENOENT' ||
+    err?.code === 'ENOTDIR' ||
+    /ENOENT|ENOTDIR/.test(String(err?.message || ''))
+  )
+}
+
+function lstatOrNull(target: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(target)
+  } catch (e) {
+    if (isMissingPathError(e)) return null
+    throw e
+  }
+}
+
+interface StagedMergeItem {
+  src: string
+  dst: string
+  dir: boolean
+  mode: number
+}
+
+/**
+ * Merge a validated staging tree into an existing destination without
+ * following symlinks or deleting unrelated pre-existing files. All conflicts
+ * are checked before any write so a rejected merge leaves destDir untouched.
+ */
+/** Exported for focused tests; callers must use safeUnzip. */
+export function mergeStagedTree(staging: string, destDir: string): void {
+  const items: StagedMergeItem[] = []
+
+  const inspectDestination = (relParts: string[], wantDir: boolean): void => {
+    let current = destDir
+    for (let i = 0; i < relParts.length; i++) {
+      current = join(current, relParts[i])
+      const st = lstatOrNull(current)
+      if (!st) return
+      if (st.isSymbolicLink()) {
+        throw new Error(`Zip-slip blocked (destination symlink: ${current.slice(0, 120)})`)
+      }
+      // Ancestor directories are validated when `collect` visits their own
+      // staging entry; only the entry itself needs a type check here.
+      if (i !== relParts.length - 1) continue
+      if (wantDir) {
+        if (!st.isDirectory()) {
+          throw new Error(`Zip-slip blocked (destination conflict: ${current.slice(0, 120)})`)
+        }
+      } else {
+        if (st.isDirectory()) {
+          throw new Error(`Zip-slip blocked (destination conflict: ${current.slice(0, 120)})`)
+        }
+        if (!st.isFile()) {
+          throw new Error(`Zip-slip blocked (destination special file: ${current.slice(0, 120)})`)
+        }
+      }
+    }
+  }
+
+  const collect = (srcDir: string, relParts: string[]): void => {
+    for (const name of readdirSync(srcDir)) {
+      const src = join(srcDir, name)
+      let st: ReturnType<typeof lstatSync>
+      try {
+        st = lstatSync(src)
+      } catch (e) {
+        if (isMissingPathError(e)) continue
+        throw e
+      }
+      if (st.isSymbolicLink()) {
+        throw new Error(`Zip-slip blocked (symlink: ${src.slice(0, 120)})`)
+      }
+      const rel = [...relParts, name]
+      const dst = join(destDir, ...rel)
+      if (st.isDirectory()) {
+        inspectDestination(rel, true)
+        items.push({ src, dst, dir: true, mode: st.mode })
+        collect(src, rel)
+      } else if (st.isFile()) {
+        inspectDestination(rel, false)
+        items.push({ src, dst, dir: false, mode: st.mode })
+      } else {
+        throw new Error(`Zip-slip blocked (unsupported entry: ${rel.join('/').slice(0, 120)})`)
+      }
+    }
+  }
+
+  collect(staging, [])
+  for (const item of items) {
+    if (item.dir) {
+      mkdirSync(item.dst, { recursive: true, mode: item.mode })
+    } else {
+      mkdirSync(dirname(item.dst), { recursive: true })
+      const existing = lstatOrNull(item.dst)
+      if (existing && existing.isSymbolicLink()) {
+        throw new Error(`Zip-slip blocked (destination symlink: ${item.dst.slice(0, 120)})`)
+      }
+      copyFileSync(item.src, item.dst)
+    }
+  }
+}
+
+/** Returns true when staging was renamed onto a fresh destination. */
+function commitStagedTree(staging: string, destDir: string): boolean {
+  const destStat = lstatOrNull(destDir)
+  if (!destStat) {
+    renameSync(staging, destDir)
+    return true
+  }
+  if (destStat.isSymbolicLink()) {
+    throw new Error(`Zip-slip blocked (destination symlink: ${destDir.slice(0, 120)})`)
+  }
+  if (!destStat.isDirectory()) {
+    throw new Error(`Zip-slip blocked (destination is not a directory)`)
+  }
+  mergeStagedTree(staging, destDir)
+  return false
+}
+
+/**
+ * Extract into a unique sibling staging directory, validate the extracted
+ * tree, then atomically move/merge into destDir. Failure cleanup only ever
+ * removes staging — pre-existing destDir contents are never deleted.
+ */
 export async function safeUnzip(zipPath: string, destDir: string): Promise<void> {
   await assertZipSafe(zipPath)
 
-  if (process.platform === 'win32') {
-    // PowerShell 5.1 binds `$true` to ZipFile.ExtractToDirectory's
-    // Encoding entryNameEncoding overload, not the bool overwrite one.
-    // Use Expand-Archive -Force (unambiguous) instead of the 3-arg .NET call.
-    const ps = [
-      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-      `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`
-    ].join(';')
-    await execFileAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], EXEC)
-  } else {
-    await execFileAsync('unzip', ['-o', zipPath, '-d', destDir], EXEC)
-  }
+  const dest = resolve(destDir)
+  const parent = dirname(dest)
+  mkdirSync(parent, { recursive: true })
+  const staging = mkdtempSync(join(parent, `.${basename(dest)}.unzip-`))
+  try {
+    if (process.platform === 'win32') {
+      // PowerShell 5.1 binds `$true` to ZipFile.ExtractToDirectory's
+      // Encoding entryNameEncoding overload, not the bool overwrite one.
+      // Use Expand-Archive -Force (unambiguous) instead of the 3-arg .NET call.
+      const ps = [
+        'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+        `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${staging.replace(/'/g, "''")}' -Force`
+      ].join(';')
+      await execFileAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], EXEC)
+    } else {
+      await execFileAsync('unzip', ['-o', zipPath, '-d', staging], EXEC)
+    }
 
-  assertExtractedInside(destDir)
+    assertExtractedInside(staging)
+    const renamed = commitStagedTree(staging, dest)
+    if (!renamed) {
+      try {
+        rmSync(staging, { recursive: true, force: true })
+      } catch {
+        /* staging cleanup is best effort */
+      }
+    }
+  } catch (err) {
+    try {
+      rmSync(staging, { recursive: true, force: true })
+    } catch {
+      /* ignore */
+    }
+    throw err
+  }
 }
 
 /**

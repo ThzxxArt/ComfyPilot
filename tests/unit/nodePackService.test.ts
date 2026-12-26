@@ -555,6 +555,7 @@ import {
   resolveInstanceConfig,
   compareVersions
 } from '../../src/main/services/nodePack'
+import { acquireEnvLock, envLockOwner, resetEnvLocksForTest } from '../../src/main/services/envLock'
 import * as cp from 'child_process'
 import * as zipSafeMod from '../../src/main/services/zipSafe'
 import * as registryMod from '../../src/main/services/registry'
@@ -731,6 +732,7 @@ function listIds(): Map<string, string> {
 beforeEach(() => {
   resetState()
   vi.clearAllMocks()
+  resetEnvLocksForTest()
 })
 
 afterEach(() => {
@@ -1119,6 +1121,357 @@ describe('install security guards', () => {
 })
 
 // =====================================================================
+// 0.2.7 install policy hardening / env lock consistency
+// =====================================================================
+describe('0.2.7 trusted install sources', () => {
+  it('rejects a caller-supplied registry repository that differs from trusted metadata', async () => {
+    h.state.settings.allowGitUrlInstall = false
+    const cloneCalls: string[][] = []
+    cpMock.__setExecHandler((_cmd, args) => {
+      if (args.includes('clone')) cloneCalls.push([...args])
+      return { stdout: '' }
+    })
+    setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ status: 'active' })
+      if (url.includes('/install')) {
+        return makeRes({
+          url: 'https://cdn.example/pack.zip',
+          repository: 'https://github.com/trusted/Good.git'
+        })
+      }
+      throw new Error('unexpected ' + url)
+    })
+    await expect(
+      nodePackService.install({
+        id: 'EvilReg',
+        source: 'registry',
+        repository: 'https://github.com/attacker/evil.git',
+        instanceId: 'inst-1'
+      })
+    ).rejects.toMatchObject({ code: 'UNTRUSTED_REPOSITORY' })
+    expect(cloneCalls).toHaveLength(0)
+    expect(h.state.dirs.has(join(ROOT, 'EvilReg'))).toBe(false)
+  })
+
+  it('rejects registry install when the status API returns HTTP 500 (fail closed)', async () => {
+    h.state.settings.allowGitUrlInstall = false
+    const cloneCalls: string[][] = []
+    cpMock.__setExecHandler((_cmd, args) => {
+      if (args.includes('clone')) cloneCalls.push([...args])
+      return { stdout: '' }
+    })
+    setFetch(async (url) => {
+      if (url.includes('/nodes/')) return makeRes({}, { ok: false, status: 500 })
+      throw new Error('unexpected ' + url)
+    })
+    await expect(
+      nodePackService.install({
+        id: 'Status500',
+        source: 'registry',
+        repository: 'https://github.com/attacker/evil.git',
+        instanceId: 'inst-1'
+      })
+    ).rejects.toMatchObject({ code: 'REGISTRY_STATUS_FAILED' })
+    expect(cloneCalls).toHaveLength(0)
+  })
+
+  it('rejects registry install when the status API fetch rejects (fail closed)', async () => {
+    h.state.settings.allowGitUrlInstall = false
+    const cloneCalls: string[][] = []
+    cpMock.__setExecHandler((_cmd, args) => {
+      if (args.includes('clone')) cloneCalls.push([...args])
+      return { stdout: '' }
+    })
+    setFetch(async () => {
+      throw new Error('status timeout')
+    })
+    await expect(
+      nodePackService.install({
+        id: 'StatusDown',
+        source: 'registry',
+        repository: 'https://github.com/attacker/evil.git',
+        instanceId: 'inst-1'
+      })
+    ).rejects.toMatchObject({ code: 'REGISTRY_STATUS_FAILED' })
+    expect(cloneCalls).toHaveLength(0)
+  })
+
+  it('rejects malformed or missing Registry status payloads', async () => {
+    h.state.settings.allowGitUrlInstall = false
+    setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes('not-json-object')
+      throw new Error('unexpected ' + url)
+    })
+    await expect(
+      nodePackService.install({ id: 'BadStatus', source: 'registry', instanceId: 'inst-1' })
+    ).rejects.toMatchObject({ code: 'REGISTRY_STATUS_INVALID' })
+
+    h.fetchRoutes.length = 0
+    setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ repository: 'x' })
+      throw new Error('unexpected ' + url)
+    })
+    await expect(
+      nodePackService.install({ id: 'NoStatus', source: 'registry', instanceId: 'inst-1' })
+    ).rejects.toMatchObject({ code: 'REGISTRY_STATUS_INVALID' })
+  })
+
+  it('allows a matching caller repository hint for a trusted registry install', async () => {
+    h.state.settings.allowGitUrlInstall = false
+    const cloneCalls: string[][] = []
+    cpMock.__setExecHandler((cmd, args) => {
+      if (args.includes('clone')) {
+        cloneCalls.push([...args])
+        const dest = args[args.length - 1]
+        h.mkdirPath(dest)
+        h.writeFile(join(dest, 'pyproject.toml'), 'name = "TrustedReg"\nversion = "1.0.0"\n')
+      }
+      return { stdout: '' }
+    })
+    setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ status: 'active' })
+      if (url.includes('/install')) {
+        return makeRes({
+          url: 'https://cdn.example/pack.zip',
+          repository: 'https://github.com/trusted/Good.git'
+        })
+      }
+      throw new Error('unexpected ' + url)
+    })
+    const rec = await nodePackService.install({
+      id: 'GoodReg',
+      source: 'registry',
+      repository: 'https://github.com/trusted/Good.git',
+      instanceId: 'inst-1'
+    })
+    expect(cloneCalls).toHaveLength(1)
+    expect(cloneCalls[0]).toContain('https://github.com/trusted/Good.git')
+    expect(rec.name).toBe('TrustedReg')
+    expect(rec.installSource).toBe('git')
+  })
+
+  it('rejects a manager install whose caller url differs from Manager channel metadata', async () => {
+    h.state.settings.allowGitUrlInstall = false
+    const cloneCalls: string[][] = []
+    cpMock.__setExecHandler((_cmd, args) => {
+      if (args.includes('clone')) cloneCalls.push([...args])
+      return { stdout: '' }
+    })
+    setFetch(async () =>
+      makeRes([
+        {
+          id: 'mgr-trusted',
+          name: 'MgrTrusted',
+          title: 'MgrTrusted',
+          repository: 'https://github.com/trusted/MgrTrusted.git'
+        }
+      ])
+    )
+    await expect(
+      nodePackService.install({
+        id: 'mgr-trusted',
+        source: 'manager',
+        url: 'https://github.com/attacker/evil.git',
+        instanceId: 'inst-1'
+      })
+    ).rejects.toMatchObject({ code: 'UNTRUSTED_REPOSITORY' })
+    expect(cloneCalls).toHaveLength(0)
+  })
+
+  it('rejects a manager install with a caller url when the channel list is unavailable', async () => {
+    h.state.settings.allowGitUrlInstall = false
+    const cloneCalls: string[][] = []
+    cpMock.__setExecHandler((_cmd, args) => {
+      if (args.includes('clone')) cloneCalls.push([...args])
+      return { stdout: '' }
+    })
+    setFetch(async () => {
+      throw new Error('manager offline')
+    })
+    await expect(
+      nodePackService.install({
+        id: 'mgr-down',
+        source: 'manager',
+        url: 'https://github.com/attacker/evil.git',
+        instanceId: 'inst-1'
+      })
+    ).rejects.toThrow(/no repository URL in the trusted Manager channel list/i)
+    expect(cloneCalls).toHaveLength(0)
+  })
+
+  it('rejects a banned Manager channel entry (fail closed)', async () => {
+    h.state.settings.allowGitUrlInstall = false
+    const cloneCalls: string[][] = []
+    cpMock.__setExecHandler((_cmd, args) => {
+      if (args.includes('clone')) cloneCalls.push([...args])
+      return { stdout: '' }
+    })
+    setFetch(async () =>
+      makeRes([
+        {
+          id: 'mgr-banned',
+          name: 'MgrBanned',
+          title: 'MgrBanned',
+          repository: 'https://github.com/evil/banned.git',
+          banned: true
+        }
+      ])
+    )
+    await expect(
+      nodePackService.install({ id: 'mgr-banned', source: 'manager', instanceId: 'inst-1' })
+    ).rejects.toThrow(/banned/i)
+    expect(cloneCalls).toHaveLength(0)
+  })
+
+  it('allows a manager install when the caller url matches trusted channel metadata', async () => {
+    h.state.settings.allowGitUrlInstall = false
+    const cloneCalls: string[][] = []
+    cpMock.__setExecHandler((cmd, args) => {
+      if (args.includes('clone')) {
+        cloneCalls.push([...args])
+        const dest = args[args.length - 1]
+        h.mkdirPath(dest)
+        h.writeFile(join(dest, 'pyproject.toml'), 'name = "MgrOk"\nversion = "1.0.0"\n')
+      }
+      return { stdout: '' }
+    })
+    setFetch(async () =>
+      makeRes([
+        {
+          id: 'mgr-ok',
+          name: 'MgrOk',
+          title: 'MgrOk',
+          repository: 'https://github.com/trusted/MgrOk.git'
+        }
+      ])
+    )
+    const rec = await nodePackService.install({
+      id: 'mgr-ok',
+      source: 'manager',
+      url: 'https://github.com/trusted/MgrOk.git',
+      instanceId: 'inst-1'
+    })
+    expect(cloneCalls).toHaveLength(1)
+    expect(cloneCalls[0]).toContain('https://github.com/trusted/MgrOk.git')
+    expect(rec.name).toBe('MgrOk')
+    expect(rec.installSource).toBe('manager')
+  })
+})
+
+describe('0.2.7 env lock across node install/uninstall', () => {
+  it('refuses install/uninstall while deps-audit holds the env lock', async () => {
+    const release = acquireEnvLock('inst-1', 'deps-audit')
+    const cloneCalls: string[][] = []
+    cpMock.__setExecHandler((_cmd, args) => {
+      if (args.includes('clone')) cloneCalls.push([...args])
+      return { stdout: '' }
+    })
+    try {
+      await expect(
+        nodePackService.install({
+          id: 'https://github.com/u/BlockedByAudit.git',
+          source: 'git',
+          instanceId: 'inst-1'
+        })
+      ).rejects.toMatchObject({ code: 'ENV_BUSY' })
+      expect(cloneCalls).toHaveLength(0)
+
+      const dir = seedPack({ name: 'EnvBlocked' })
+      const first = nodePackService.list('inst-1').find((p) => p.name === 'EnvBlocked')!
+      h.state.nodePacks = [
+        {
+          id: first.id,
+          name: 'EnvBlocked',
+          locked: false,
+          installSource: 'local',
+          version: '1.0.0',
+          issues: [],
+          tags: [],
+          nodeList: [],
+          path: dir
+        }
+      ]
+      await expect(nodePackService.uninstall('EnvBlocked', 'inst-1')).rejects.toMatchObject({
+        code: 'ENV_BUSY'
+      })
+      expect(h.state.dirs.has(dir)).toBe(true)
+      expect(h.state.nodePacks.some((p) => p.name === 'EnvBlocked')).toBe(true)
+    } finally {
+      release()
+    }
+  })
+
+  it('holds the shared env lock while instantiating pip deps and releases it', async () => {
+    h.state.settings.allowPipInstall = true
+    h.mkdirPath(join('C:/fake/.venv', 'Scripts'))
+    h.writeFile(join('C:/fake/.venv', 'Scripts', 'python.exe'), '')
+    const ownersDuringPip: Array<string | undefined> = []
+    cpMock.__setExecHandler((cmd, args) => {
+      if (args.includes('clone')) {
+        const dest = args[args.length - 1]
+        h.mkdirPath(dest)
+        h.writeFile(join(dest, 'requirements.txt'), 'requests\n')
+        h.writeFile(join(dest, 'pyproject.toml'), 'name = "LockPip"\nversion = "1.0.0"\n')
+        return { stdout: '' }
+      }
+      if (args.includes('pip')) {
+        ownersDuringPip.push(envLockOwner('inst-1'))
+        if (args.includes('--version')) return { stdout: 'pip 24.0' }
+        return { stdout: 'Successfully installed requests', stderr: '' }
+      }
+      return { stdout: '' }
+    })
+    const rec = await nodePackService.install({
+      id: 'https://github.com/u/LockPip.git',
+      source: 'git',
+      instanceId: 'inst-1'
+    })
+    expect(rec.name).toBe('LockPip')
+    expect(ownersDuringPip.length).toBeGreaterThan(0)
+    expect(ownersDuringPip.every((o) => o === 'node-install')).toBe(true)
+    expect(envLockOwner('inst-1')).toBeUndefined()
+  })
+
+  it('keeps the pack dir and DB row when uninstall pip cleanup is aborted', async () => {
+    const dir = seedPack({ name: 'PipAbort' })
+    const first = nodePackService.list('inst-1').find((p) => p.name === 'PipAbort')!
+    h.state.nodePacks = [
+      {
+        id: first.id,
+        name: 'PipAbort',
+        locked: false,
+        installSource: 'local',
+        version: '1.0.0',
+        issues: [],
+        tags: [],
+        nodeList: [],
+        path: dir,
+        pipRequirements: ['requests']
+      }
+    ]
+    h.mkdirPath(join('C:/fake/.venv', 'Scripts'))
+    h.writeFile(join('C:/fake/.venv', 'Scripts', 'python.exe'), '')
+    const ownersDuringPip: Array<string | undefined> = []
+    cpMock.__setExecHandler((cmd, args) => {
+      if (args.includes('pip')) {
+        ownersDuringPip.push(envLockOwner('inst-1'))
+        if (args.includes('--version')) return { stdout: 'pip 24.0' }
+        return { error: Object.assign(new Error('aborted'), { name: 'AbortError' }) }
+      }
+      return { stdout: '' }
+    })
+    await expect(
+      nodePackService.uninstall('PipAbort', 'inst-1', { removePipDeps: true })
+    ).rejects.toThrow(/aborted/i)
+    expect(ownersDuringPip.length).toBeGreaterThan(0)
+    expect(ownersDuringPip.every((o) => o === 'node-uninstall')).toBe(true)
+    expect(h.state.dirs.has(dir)).toBe(true)
+    expect(h.state.nodePacks.some((p) => p.name === 'PipAbort')).toBe(true)
+    expect(envLockOwner('inst-1')).toBeUndefined()
+  })
+})
+
+// =====================================================================
 // install �?git / manager channel
 // =====================================================================
 describe('install via git/manager channel', () => {
@@ -1275,6 +1628,9 @@ describe('install via git/manager channel', () => {
 describe('install via registry channel', () => {
   function seedRegistryHappy(unzipImpl: (dest?: string) => void): void {
     setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) {
+        return makeRes({ status: 'active' })
+      }
       if (url.includes('/nodes/') && url.includes('/install')) {
         return makeRes({ url: 'https://cdn.example/pack.zip', status: 'active' })
       }
@@ -1350,6 +1706,7 @@ describe('install via registry channel', () => {
 
   it('throws when the registry reports the pack is banned', async () => {
     setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ status: 'active' })
       if (url.includes('/install')) return makeRes({ status: 'banned' })
       throw new Error('unexpected')
     })
@@ -1373,7 +1730,11 @@ describe('install via registry channel', () => {
   })
 
   it('blocks an unsafe download URL scheme', async () => {
-    setFetch(async () => makeRes({ url: 'ftp://evil/pack.zip' }))
+    setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ status: 'active' })
+      if (url.includes('/install')) return makeRes({ url: 'ftp://evil/pack.zip' })
+      throw new Error('unexpected ' + url)
+    })
     await expect(
       nodePackService.install({ id: 'Evil', source: 'registry', instanceId: 'inst-1' })
     ).rejects.toThrow(/blocked/i)
@@ -1381,6 +1742,7 @@ describe('install via registry channel', () => {
 
   it('throws when the zip download fails', async () => {
     setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ status: 'active' })
       if (url.includes('/install')) return makeRes({ url: 'https://cdn.example/pack.zip' })
       return makeRes({}, { ok: false, status: 404 })
     })
@@ -1391,6 +1753,7 @@ describe('install via registry channel', () => {
 
   it('cleans up tmp zip and dest when unzip throws', async () => {
     setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ status: 'active' })
       if (url.includes('/install')) return makeRes({ url: 'https://cdn.example/pack.zip' })
       return makeRes('zip-bytes')
     })
@@ -1413,6 +1776,7 @@ describe('install via registry channel', () => {
     const urls: string[] = []
     setFetch(async (url) => {
       urls.push(url)
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ status: 'active' })
       if (url.includes('/install')) return makeRes({ downloadUrl: 'https://cdn.example/pack.zip' })
       return makeRes('zip-bytes')
     })
@@ -1428,7 +1792,7 @@ describe('install via registry channel', () => {
       source: 'registry',
       instanceId: 'inst-1'
     })
-    expect(urls[0]).toContain('/nodes/VerPack/install/2.0.0')
+    expect(urls.some((u) => u.includes('/nodes/VerPack/install/2.0.0'))).toBe(true)
   })
 })
 
@@ -1963,6 +2327,7 @@ describe('NodePackService.update', () => {
       }
     ]
     setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ status: 'active' })
       if (url.includes('/install')) return makeRes({ url: 'https://cdn.example/pack.zip' })
       return makeRes('zip')
     })
@@ -2003,6 +2368,7 @@ describe('NodePackService.update', () => {
       }
     ]
     setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ status: 'active' })
       if (url.includes('/install')) return makeRes({ url: 'https://cdn.example/pack.zip' })
       return makeRes('zip')
     })
@@ -2072,6 +2438,7 @@ describe('NodePackService.update', () => {
       }
     ]
     setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ status: 'active' })
       if (url.includes('/install')) return makeRes({}, { ok: false, status: 502 })
       return makeRes('zip')
     })
@@ -2101,6 +2468,7 @@ describe('NodePackService.update', () => {
       }
     ]
     setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ status: 'active' })
       if (url.includes('/install')) return makeRes({}, { ok: false, status: 500 })
       return makeRes('zip')
     })
@@ -3777,7 +4145,7 @@ describe('edge branches', () => {
     expect(h.state.snapshots).toHaveLength(0)
   })
 
-  it('uninstall keeps going when both rename and rm fail', async () => {
+  it('fails and keeps the DB record when both rename and rm fail', async () => {
     const dir = seedPack({ name: 'Stuck' })
     h.state.renameFail.add(dir)
     h.state.rmFail.add(dir)
@@ -3795,10 +4163,10 @@ describe('edge branches', () => {
         path: dir
       }
     ]
-    const ok = await nodePackService.uninstall('Stuck', 'inst-1')
-    expect(ok).toBe(true)
-    // DB row is still deleted even if the directory could not be removed
-    expect(h.state.nodePacks.find((p) => p.name === 'Stuck')).toBeUndefined()
+    await expect(nodePackService.uninstall('Stuck', 'inst-1')).rejects.toThrow(/Failed to remove/i)
+    // Directory still exists and DB row is kept so a retry is possible.
+    expect(h.state.dirs.has(dir)).toBe(true)
+    expect(h.state.nodePacks.find((p) => p.name === 'Stuck')).toBeTruthy()
   })
 
   it('update reports backup-cleanup failure but still succeeds', async () => {
@@ -3822,6 +4190,7 @@ describe('edge branches', () => {
       }
     ]
     setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) return makeRes({ status: 'active' })
       if (url.includes('/install')) return makeRes({ url: 'https://cdn.example/pack.zip' })
       return makeRes('zip')
     })
@@ -4613,6 +4982,9 @@ describe('node pack edge branches', () => {
 
   function seedRegistryNoInstance(writer: (dest: string) => void): void {
     setFetch(async (url) => {
+      if (url.includes('/nodes/') && !url.includes('/install')) {
+        return makeRes({ status: 'active' })
+      }
       if (url.includes('/install')) return makeRes({ url: 'https://cdn.example/pack.zip' })
       if (url.includes('pack.zip')) return makeRes('zip-bytes')
       throw new Error('unexpected ' + url)
@@ -4689,8 +5061,7 @@ describe('node pack edge branches', () => {
     nodePackService.on('op-log', (e: { line?: string }) => logs.push(String(e.line || '')))
     const rec = await nodePackService.install({
       id: 'Flagged',
-      source: 'registry',
-      repository: 'https://github.com/example/Flagged.git'
+      source: 'registry'
     })
     expect(rec.name).toBe('Flagged')
     expect(logs.join('\n')).toContain('flagged')

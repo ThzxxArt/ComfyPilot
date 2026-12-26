@@ -90,6 +90,12 @@ let offBatch: (() => void) | null = null
 let offOpLog: (() => void) | null = null
 let offCheck: (() => void) | null = null
 
+function isTerminalProgressStatus(status: string | undefined): boolean {
+  return (
+    status === 'done' || status === 'failed' || status === 'cancelled' || status === 'interrupted'
+  )
+}
+
 /** Write into the shared progress slot only when this kind owns it (or slot is free/finished). */
 function writeProgress(kind: 'comfy-update' | 'repair' | 'node-op', payload: unknown): void {
   if (progressKind.value === null || progressKind.value === kind || progressFinished.value) {
@@ -97,10 +103,20 @@ function writeProgress(kind: 'comfy-update' | 'repair' | 'node-op', payload: unk
     progressFinished.value = false
     progress.value = payload as UpdateProgress
     const status = (payload as UpdateProgress | null)?.status
-    // `cancelled` is terminal too (0.1.11) — leaving it out kept the slot
-    // "busy" forever and blocked later streams from claiming it.
-    if (status === 'done' || status === 'failed' || status === 'cancelled') {
+    // `cancelled`/`interrupted` are terminal too (0.1.11 / 0.2.5) — leaving
+    // them out kept the slot "busy" forever and left the updating flags stuck.
+    if (isTerminalProgressStatus(status)) {
       progressFinished.value = true
+      const iid = (payload as UpdateProgress | null)?.instanceId
+      if (kind === 'comfy-update') {
+        updatingComfy.value = false
+        if (!iid || updatingInstanceId.value === iid) updatingInstanceId.value = null
+        cancelling.value = false
+      } else if (kind === 'repair') {
+        repairing.value = false
+        if (!iid || updatingInstanceId.value === iid) updatingInstanceId.value = null
+        cancelling.value = false
+      }
     }
   }
 }
@@ -199,6 +215,8 @@ interface NodeBatchView {
   active: boolean
 }
 const nodeBatchViews = new Map<string, NodeBatchView>()
+/** Last batch id seen per instance — late events from a previous batch are ignored. */
+const nodeBatchActiveIds = new Map<string, string>()
 
 /**
  * Cap the per-instance maps (0.1.16). A long session that touches many
@@ -399,6 +417,11 @@ function ensureNodeSubscribed(): void {
       if (!e?.phase) return
       lastNodeOpAt.value = Date.now()
       const iid = e.instanceId || viewedNodeInstanceId.value || 'default'
+      const phaseIsStart = e.phase === 'checking' || e.phase === 'start'
+      const activeBatchId = nodeBatchActiveIds.get(iid)
+      if (!phaseIsStart && activeBatchId && e.batchId && e.batchId !== activeBatchId) {
+        return
+      }
       if (!viewedNodeInstanceId.value) viewedNodeInstanceId.value = iid
       let view = nodeBatchViews.get(iid)
       if (!view) {
@@ -407,9 +430,10 @@ function ensureNodeSubscribed(): void {
         evictOldest(nodeBatchViews, iid)
       }
       view.event = e
-      if (e.phase === 'checking' || e.phase === 'start') {
+      if (phaseIsStart) {
         view.active = true
         view.entries = []
+        if (e.batchId) nodeBatchActiveIds.set(iid, e.batchId)
         // A fresh batch starts a fresh log for its instance (runId stays the
         // same across packs by design, so runId alone cannot reset it).
         const opView = getOpView(iid)
@@ -424,7 +448,11 @@ function ensureNodeSubscribed(): void {
         view.active = false
         for (const entry of view.entries) {
           if (entry.status === 'running') {
-            entry.status = e.summary?.cancelled ? 'cancelled' : 'done'
+            entry.status = e.summary?.cancelled
+              ? 'cancelled'
+              : e.phase === 'batch-error'
+                ? 'failed'
+                : 'done'
           }
         }
       }
@@ -435,7 +463,18 @@ function ensureNodeSubscribed(): void {
     offOpLog = onIpc(IPC_EVENTS.nodeOpLog, (payload) => {
       const line = payload as NodeOpLogEvent
       if (!line?.line) return
-      appendNodeOpLog(line.instanceId || '', {
+      const iid = line.instanceId || ''
+      const view = getOpView(iid)
+      // Ignore a late log line from a previous run on the same instance.
+      if (
+        line.runId &&
+        view.progress?.runId &&
+        isTerminalProgressStatus(view.progress.status) === false &&
+        line.runId !== view.progress.runId
+      ) {
+        return
+      }
+      appendNodeOpLog(iid, {
         packName: line.packName,
         line: line.line,
         ts: line.ts
@@ -468,6 +507,7 @@ export function useComfyUpdate() {
    */
   async function hydrateActiveOp(): Promise<void> {
     if (progressKind.value !== null && !progressFinished.value) return
+    let sawRunning = false
     try {
       const upd = await ipc('instance.updateStatus')
       if (upd && upd.status === 'running') {
@@ -476,6 +516,7 @@ export function useComfyUpdate() {
         progress.value = upd
         updatingComfy.value = true
         updatingInstanceId.value = upd.instanceId
+        sawRunning = true
         return
       }
     } catch {
@@ -489,9 +530,20 @@ export function useComfyUpdate() {
         progress.value = rep
         repairing.value = true
         updatingInstanceId.value = rep.instanceId
+        sawRunning = true
       }
     } catch {
       /* best-effort */
+    }
+    // Neither operation is running: a reload/hydration must not leave a
+    // previous "updating/repairing" flag stuck forever.
+    if (!sawRunning) {
+      if (progressKind.value === null || progressKind.value === 'comfy-update') {
+        updatingComfy.value = false
+      }
+      if (progressKind.value === null || progressKind.value === 'repair') {
+        repairing.value = false
+      }
     }
   }
 
@@ -532,32 +584,36 @@ export function useComfyUpdate() {
     opts?: ComfyUpdateOptions
   ): Promise<UpdateProgress> {
     ensureSubscribed()
-    // Resume banner if an update is already running for this machine.
-    try {
-      const running = await ipc('instance.updateStatus')
-      if (running && running.status === 'running') {
-        progressKind.value = 'comfy-update'
-        progress.value = running
-      }
-    } catch {
-      /* updateStatus is best-effort */
-    }
+    // Claim the slot BEFORE any await / status read: the old order overwrote
+    // another live operation's progress before OP_BUSY could be raised.
     claimProgressOwner('comfy-update')
     updatingComfy.value = true
     updatingInstanceId.value = instanceId
     cancelling.value = false
     try {
+      // Resume banner if an update is already running for this machine.
+      try {
+        const running = await ipc('instance.updateStatus')
+        if (running && running.status === 'running') {
+          progressKind.value = 'comfy-update'
+          progressFinished.value = false
+          progress.value = running
+        }
+      } catch {
+        /* updateStatus is best-effort */
+      }
       const result = await ipc('instance.updateComfy', instanceId, opts)
       progressKind.value = 'comfy-update'
       progress.value = result
-      // cancelled is terminal too: otherwise the finally released the slot and
-      // the modal lost its steps while the user was still looking at it.
-      progressFinished.value =
-        result.status === 'done' || result.status === 'failed' || result.status === 'cancelled'
+      // cancelled/interrupted are terminal too: otherwise the finally released
+      // the slot and the modal lost its steps while the user was still looking.
+      progressFinished.value = isTerminalProgressStatus(result.status)
       return result
     } finally {
       updatingComfy.value = false
-      updatingInstanceId.value = null
+      if (!updatingInstanceId.value || updatingInstanceId.value === instanceId) {
+        updatingInstanceId.value = null
+      }
       cancelling.value = false
       // Release the slot so a subsequent node-op can claim it.
       if (progressKind.value === 'comfy-update' && !progressFinished.value)
@@ -611,6 +667,7 @@ export function useComfyUpdate() {
   return {
     progress,
     progressKind,
+    progressFinished,
     updating,
     updatingComfy,
     repairing,

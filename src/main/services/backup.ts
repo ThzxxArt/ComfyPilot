@@ -13,7 +13,7 @@ import {
   readdirSync,
   writeSync
 } from 'fs'
-import { join, basename, dirname, relative, isAbsolute } from 'path'
+import { join, basename, dirname, extname, relative, isAbsolute } from 'path'
 import { randomUUID } from 'crypto'
 import { resolveEffectiveInstance } from '@shared/instanceLayout'
 import type {
@@ -276,6 +276,8 @@ const PROFILE_KEYS = new Set([
   'tempDirectory',
   'previewsDirectory',
   'cacheRam',
+  'cacheRamInactive',
+  'maxConcurrentWorkflows',
   'cudaDevice',
   'disableDynamicVram',
   'disableFastDisk',
@@ -303,6 +305,117 @@ function pathIsUnderRoots(value: string, roots: string[], instancePath: string):
   if (value.split(/[\\/]+/).includes('..')) return false
   const abs = /^[a-zA-Z]:[\\/]|^\//.test(value) ? value : join(instancePath, value)
   return Boolean(resolveInsideAnyRoot(abs, [instancePath, ...roots]))
+}
+
+// 0.2.7 WP3: a restored model record may only reference a real model file
+// under roots THIS machine already trusts (current settings / instances /
+// userData). A backup-supplied `modelScanRoots` is data, never a trust anchor.
+const RESTORED_MODEL_EXTS = new Set([
+  '.safetensors',
+  '.ckpt',
+  '.pt',
+  '.pth',
+  '.pt2',
+  '.bin',
+  '.gguf',
+  '.onnx',
+  '.sft'
+])
+
+function trustedModelRoots(): string[] {
+  const roots: string[] = []
+  try {
+    roots.push(userDataDir())
+  } catch {
+    /* ignore */
+  }
+  for (const c of loadInstanceConfigs()) {
+    if (!c.path) continue
+    try {
+      roots.push(resolveEffectiveInstance(c).dirs.models)
+    } catch {
+      roots.push(join(c.path, 'models'))
+    }
+  }
+  try {
+    for (const r of loadSettings().modelScanRoots || []) {
+      if (typeof r === 'string' && r) roots.push(r)
+    }
+  } catch {
+    /* ignore */
+  }
+  return [...new Set(roots.filter(Boolean))]
+}
+
+// eslint-disable-next-line no-control-regex -- reject control characters in restored interpreter paths
+const RESTORED_PATH_CONTROL = /[\x00-\x1f\x7f]/
+const RESTORED_PYTHON_NAME = /^python(?:3(?:\.\d+)?)?(?:\.exe)?$/
+
+/**
+ * 0.2.7 WP3: restored `pythonPath` must be an absolute, interpreter-shaped
+ * path. Bare command names (`cmd`, `powershell`, `python`, `evil`) go through
+ * PATH and are never trusted; system locations must be anchored to real
+ * system prefixes (an attacker-shaped `/tmp/.../python/python.exe` is not).
+ */
+function restoredPythonPathAllowed(pythonPath: string, instancePath: string): boolean {
+  if (!pythonPath || RESTORED_PATH_CONTROL.test(pythonPath)) return false
+  if (!/^(?:[a-zA-Z]:[\\/]|\/(?!\/))/.test(pythonPath)) return false
+  const cleaned = pythonPath.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  if (cleaned.startsWith('//') || cleaned.endsWith('/')) return false
+  const segments = cleaned.split('/')
+  if (segments.some((s) => s === '.' || s === '..')) return false
+  const lower = cleaned.toLowerCase()
+  const base = lower.slice(lower.lastIndexOf('/') + 1)
+  if (!RESTORED_PYTHON_NAME.test(base)) return false
+
+  const shapeUnder = (root: string): boolean => {
+    const normalizedRoot = root.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    const rel = lower.startsWith(`${normalizedRoot}/`) ? lower.slice(normalizedRoot.length + 1) : ''
+    if (!rel) return false
+    return (
+      /^(?:python|python_embeded|python_embedded)\/(?:python\.exe|bin\/python(?:3(?:\.\d+)?)?|scripts\/python(?:\.exe)?)$/.test(
+        rel
+      ) || /^\.?venv[^/]*\/(?:bin\/python(?:3(?:\.\d+)?)?|scripts\/python(?:\.exe)?)$/.test(rel)
+    )
+  }
+  if (resolveInsideAnyRoot(pythonPath, [instancePath]) && shapeUnder(instancePath)) return true
+  const parent = dirname(instancePath)
+  if (parent !== instancePath && resolveInsideAnyRoot(pythonPath, [parent]) && shapeUnder(parent)) {
+    return true
+  }
+
+  // Anchored system-install prefixes only. A path merely containing
+  // `/program files/` or `/opt/` further down cannot pass these patterns.
+  if (
+    /^\/(?:usr\/)?bin\/python(?:3(?:\.\d+)?)?$/.test(lower) ||
+    /^\/usr\/local\/bin\/python(?:3(?:\.\d+)?)?$/.test(lower) ||
+    /^\/opt\/(?:[^/]+\/)*(?:bin\/)?python(?:3(?:\.\d+)?)?$/.test(lower) ||
+    /^(?:\/home\/[^/]+|\/users\/[^/]+|\/root)\/(?:anaconda[^/]*|miniconda[^/]*|miniforge[^/]*|mambaforge[^/]*)(?:\/envs\/[^/]+)?\/(?:bin\/)?python(?:3(?:\.\d+)?)?$/.test(
+      lower
+    ) ||
+    /^\/usr\/local\/(?:anaconda[^/]*|miniconda[^/]*|miniforge[^/]*|mambaforge[^/]*)(?:\/envs\/[^/]+)?\/bin\/python(?:3(?:\.\d+)?)?$/.test(
+      lower
+    ) ||
+    /^\/library\/frameworks\/python\.framework\/versions\/[^/]+\/(?:bin\/python(?:3(?:\.\d+)?)?|resources\/python\.app\/contents\/macos\/python(?:3(?:\.\d+)?)?)$/.test(
+      lower
+    ) ||
+    /^[a-z]:\/windows\/system32\/python(?:3(?:\.\d+)?)?\.exe$/.test(lower) ||
+    /^[a-z]:\/program files(?: \(x86\))?\/(?:(?:python|comfyui|conda|anaconda|miniconda)[^/]*\/)*(?:python(?:3(?:\.\d+)?)?\.exe)$/.test(
+      lower
+    ) ||
+    /^[a-z]:\/users\/[^/]+\/appdata\/local\/(?:programs\/python\/(?:python[^/]*\/)?|(?:anaconda|miniconda|miniforge|mambaforge)[^/]*(?:\/envs\/[^/]+)?\/)python(?:3(?:\.\d+)?)?\.exe$/.test(
+      lower
+    ) ||
+    /^[a-z]:\/users\/[^/]+\/(?:anaconda|miniconda|miniforge|mambaforge)[^/]*(?:\/envs\/[^/]+)?\/python(?:3(?:\.\d+)?)?\.exe$/.test(
+      lower
+    ) ||
+    /^[a-z]:\/programdata\/(?:anaconda|miniconda|miniforge|mambaforge)[^/]*(?:\/envs\/[^/]+)?\/python(?:3(?:\.\d+)?)?\.exe$/.test(
+      lower
+    )
+  ) {
+    return true
+  }
+  return false
 }
 
 /**
@@ -347,28 +460,7 @@ function sanitizeRestoredInstance(
   }
   const pythonPath = String(out.pythonPath || '')
   if (pythonPath) {
-    const lower = pythonPath.replace(/\\/g, '/').toLowerCase()
-    const bare = !lower.includes('/')
-    const inInstance = Boolean(resolveInsideAnyRoot(pythonPath, [path]))
-    const beside = Boolean(resolveInsideAnyRoot(pythonPath, [dirname(path)]))
-    // Interpreter-shaped locations only: <root>/python*/python.exe or
-    // <root>/.venv/bin/python. An arbitrary executable inside the instance
-    // (e.g. custom_nodes/evil/python.exe) is not trusted.
-    const interpreterShape =
-      /(?:^|\/)(?:python|python_embeded|python_embedded)\/(?:python\.exe|bin\/python(?:3(?:\.\d+)?)?)$|(?:^|\/)\.?venv[^/]*\/(?:bin\/python(?:3(?:\.\d+)?)?|scripts\/python(?:\.exe)?)$/
-    const pythonName = /(?:^|\/)python(?:3(?:\.\d+)?)?(?:\.exe)?$/.test(lower)
-    // A system interpreter is fine; a path merely SHAPED like one (e.g.
-    // /tmp/evil/python/python.exe) is not. The previous regex accepted any
-    // `.../python/python.exe`, which let a crafted backup execute an arbitrary
-    // dropped binary on the next launch (S4).
-    const systemPython =
-      /\/windows\/system32\/|\/program files\/|\/program files \(x86\)\/|\/usr\/bin\/|\/usr\/local\/bin\/|\/opt\/|\/appdata\/local\/programs\/python\/|\/miniconda|\/anaconda/.test(
-        lower
-      )
-    if (
-      !bare &&
-      (!pythonName || (!((inInstance || beside) && interpreterShape.test(lower)) && !systemPython))
-    ) {
+    if (!restoredPythonPathAllowed(pythonPath, String(path || ''))) {
       out.pythonPath = ''
       warnings.push(`instance ${label}: pythonPath rejected — cleared`)
     }
@@ -899,23 +991,30 @@ export class BackupService {
       if (sections.has('remotes') && listFor('remotes')) {
         const local = new Map(listRemotes().map((r) => [r.id, r]))
         const items = (listFor('remotes') as Array<Record<string, unknown>>).map((r) => {
-          // 0.2.0: a backup never carries API keys. Reuse THIS machine's key
-          // only when both id and endpoint origin match; otherwise the record
-          // is restored without a credential and must be re-entered.
-          const { apiKeyLocked: _ignored, credentialOrigin: _origin, ...rest } = r
+          // 0.2.7 WP3: never take a plaintext credential from the backup.
+          // Reuse THIS machine's stored key only when both id and endpoint
+          // origin match; otherwise restore the record without a key.
           const id = String(r.id || '')
-          const incomingOrigin = credentialOriginForUrl(String(r.baseUrl || ''))
+          const baseUrl = String(r.baseUrl || '')
+          const incomingOrigin = credentialOriginForUrl(baseUrl)
           const prev = local.get(id)
           const prevOrigin = prev
             ? prev.credentialOrigin || credentialOriginForUrl(prev.baseUrl)
             : ''
-          const plain =
-            String(r.apiKey || '') ||
-            (prev && incomingOrigin === prevOrigin ? String(prev.apiKey || '') : '')
+          const reusableKey =
+            prev && !prev.apiKeyLocked && prevOrigin && incomingOrigin === prevOrigin
+              ? String(prev.apiKey || '')
+              : ''
+          // Whitelist backup-imported fields; drop unknown/executable and
+          // credential fields (apiKey, credentialOrigin, apiKeyLocked, ...).
+          const out: Record<string, unknown> = { id, baseUrl }
+          if (r.name !== undefined) out.name = String(r.name)
+          if (r.label !== undefined) out.label = String(r.label)
+          if (r.enabled !== undefined) out.enabled = Boolean(r.enabled)
           return {
-            ...rest,
+            ...out,
             credentialOrigin: incomingOrigin,
-            apiKey: plain ? encryptSecret(plain) : ''
+            apiKey: reusableKey ? encryptSecret(reusableKey) : ''
           }
         })
         replaceList('remote_instances', items)
@@ -1107,11 +1206,9 @@ export class BackupService {
     }
 
     const roots = restoreRoots()
-    // 0.2.5 WP9: the backup's own modelScanRoots are candidate roots when they
-    // still exist on this machine (cross-machine / moved-drive restores).
-    for (const r of (settings?.modelScanRoots as string[] | undefined) || []) {
-      if (typeof r === 'string' && r && existsSync(r)) roots.push(r)
-    }
+    // 0.2.7 WP3: NEVER append backup-supplied modelScanRoots to the trusted
+    // root list. They are restored settings data only; they must not validate
+    // restored instance / node-pack / model paths.
     const invalidPaths: string[] = []
 
     // Instance paths decide where the app runs commands and writes files. An
@@ -1202,15 +1299,40 @@ export class BackupService {
           warnings.push(`remote ${id}: API key is locked on this machine — kept local record`)
           continue
         }
-        kept.push(r)
+        // Whitelist fields from untrusted backup records. Credentials
+        // (apiKey / credentialOrigin / apiKeyLocked) are never imported.
+        const clean: Record<string, unknown> = { id, baseUrl }
+        if (r.name !== undefined) clean.name = String(r.name)
+        if (r.label !== undefined) clean.label = String(r.label)
+        if (r.enabled !== undefined) clean.enabled = Boolean(r.enabled)
+        kept.push(clean)
       }
       lists.remotes = kept
     }
-    // Model paths feed delete/move/download operations — same containment.
-    for (const m of (lists.models || []) as Array<Record<string, unknown>>) {
-      const p = String(m.path || '')
-      if (!p) continue
-      if (!matchRoot(p, roots)) invalidPaths.push(`model ${String(m.name || m.id || '?')}: ${p}`)
+    // 0.2.7 WP3: model paths feed delete/move/download operations. Only accept
+    // records inside roots this machine already trusts (current settings
+    // roots, instance effective models dirs, userData) AND a model extension.
+    // Invalid records are skipped with a warning, never trusted as delete
+    // targets (and never treated as fatal for unrelated sections).
+    if (lists.models) {
+      const modelRoots = trustedModelRoots()
+      const kept: Array<Record<string, unknown>> = []
+      for (const m of lists.models as Array<Record<string, unknown>>) {
+        const label = String(m.name || m.id || '?')
+        const p = String(m.path || '')
+        if (!p || /[\0\r\n]/.test(p)) {
+          warnings.push(`model ${label}: invalid path — skipped`)
+          continue
+        }
+        if (!matchRoot(p, modelRoots) || !RESTORED_MODEL_EXTS.has(extname(p).toLowerCase())) {
+          warnings.push(
+            `model ${label}: path outside this machine's trusted model roots or unsupported extension — skipped`
+          )
+          continue
+        }
+        kept.push(m)
+      }
+      lists.models = kept
     }
 
     // Workflow files: only workflow directories are writable (0.1.18

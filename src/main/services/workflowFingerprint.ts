@@ -14,7 +14,7 @@ import { createHash } from 'crypto'
 import { existsSync, readFileSync, statSync } from 'fs'
 import type { WorkflowRecord } from '@shared/types'
 import { toApiPrompt } from './workflowConvert'
-import { readPngTextMetaFromFile } from './workflow'
+import { readPngTextMetaFromFile, selectPngGraph } from './workflow'
 import { listWorkflows } from './db'
 import { LruCache } from './lru'
 
@@ -65,15 +65,9 @@ function hashOfFile(path: string): string | null {
         hash = null
       }
     } else if (/\.png$/i.test(path)) {
+      // Same workflow/prompt selection/order as workflow.ts analysis/import.
       const meta = readPngTextMetaFromFile(path)
-      const raw = String(meta.workflow || meta.prompt || '')
-      if (raw) {
-        try {
-          hash = fingerprintOf(JSON.parse(raw) as Record<string, unknown>)
-        } catch {
-          hash = null
-        }
-      }
+      hash = fingerprintOf(selectPngGraph(meta, 'workflow'))
     }
     fileHashCache.set(path, { size: st.size, mtimeMs: st.mtimeMs, hash })
     return hash

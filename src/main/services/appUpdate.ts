@@ -91,18 +91,22 @@ const TRUSTED_UPDATE_HOSTS = new Set([
 const TRUSTED_REPO_PATH = '/ThzxxArt/ComfyPilot/'
 
 /**
- * 0.2.5 WP10: electron-updater's GitHub provider is configured in the signed
- * app-update.yml, but a compromised feed response must not be accepted blindly.
- * Every absolute file URL must be GitHub-hosted and under this repository; an
- * unexpected publisher is surfaced as an error and never auto-installed.
+ * 0.2.5 WP10 / 0.2.7 WP2: electron-updater's GitHub provider is configured in
+ * the signed app-update.yml, but a compromised feed response must not be
+ * accepted blindly. Fail CLOSED: the metadata must carry a non-empty `files`
+ * array and every entry must be an absolute https URL under this repository.
+ * Missing files, non-arrays, empty arrays, relative/http URLs and untrusted
+ * hosts/paths are rejected.
  */
-function isTrustedUpdateInfo(info: unknown): boolean {
-  const files = (info as { files?: Array<{ url?: unknown }> })?.files
-  if (!Array.isArray(files)) return true
+export function isTrustedUpdateInfo(info: unknown): boolean {
+  if (!info || typeof info !== 'object' || Array.isArray(info)) return false
+  const files = (info as { files?: unknown }).files
+  if (!Array.isArray(files) || files.length === 0) return false
   for (const f of files) {
-    const raw = String(f?.url || '')
-    if (!raw) continue
-    if (!/^https?:\/\//i.test(raw)) continue
+    if (!f || typeof f !== 'object' || Array.isArray(f)) return false
+    const raw = (f as { url?: unknown }).url
+    if (typeof raw !== 'string' || !raw.trim()) return false
+    if (!/^https:\/\//i.test(raw)) return false
     try {
       const u = new URL(raw)
       if (u.protocol !== 'https:') return false
@@ -315,12 +319,22 @@ export async function checkAppUpdate(): Promise<AppUpdateStatus> {
     // The event stream is authoritative; this fallback covers updaters that
     // return a result without emitting events.
     if (lastStatus.status === 'checking') {
-      const latest = result?.updateInfo?.version
+      const info = result?.updateInfo
+      // Fallback path must pass the exact same publisher trust gate as events.
+      if (!isTrustedUpdateInfo(info)) {
+        return finish({
+          status: 'error',
+          currentVersion: APP_VERSION,
+          error: 'Update publisher is not the trusted ComfyPilot repository',
+          checkedAt: Date.now()
+        })
+      }
+      const latest = String((info as { version?: unknown })?.version || '')
       const available = Boolean(latest && compareVersions(latest, APP_VERSION) > 0)
       return finish({
         status: available ? 'available' : 'not-available',
         currentVersion: APP_VERSION,
-        availableVersion: latest,
+        availableVersion: available ? latest : undefined,
         checkedAt: Date.now()
       })
     }

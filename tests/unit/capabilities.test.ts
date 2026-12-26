@@ -90,8 +90,8 @@ describe('capabilityService (0.1.10)', () => {
 
   it('remembers the online version for the running lifetime and clears on invalidate (0.1.11.1)', async () => {
     const { capabilityService } = await fresh()
-    routes.set('/system_stats', () => json(fullStats))
-    routes.set('/features', () => json({}))
+    routes.set('/api/system_stats', () => json(fullStats))
+    routes.set('/api/features', () => json({}))
     routes.set('/api/jobs', () => json({ jobs: [] }))
     await capabilityService.probe('inst-a')
     expect(capabilityService.knownVersionForInstance('inst-a')).toBe('0.39.0')
@@ -107,8 +107,8 @@ describe('capabilityService (0.1.10)', () => {
 
   it('parses /system_stats facts exactly as reported', async () => {
     const { capabilityService } = await fresh()
-    routes.set('/system_stats', () => json(fullStats))
-    routes.set('/features', () => json({ flags: { supports_preview_metadata: true } }))
+    routes.set('/api/system_stats', () => json(fullStats))
+    routes.set('/api/features', () => json({ flags: { supports_preview_metadata: true } }))
     routes.set('/api/jobs', () => json({ jobs: [], pagination: {} }))
 
     const caps = await capabilityService.probe('inst-a')
@@ -130,8 +130,10 @@ describe('capabilityService (0.1.10)', () => {
 
   it('leaves optional fields undefined when the server omits them', async () => {
     const { capabilityService } = await fresh()
-    routes.set('/system_stats', () => json({ system: { comfyui_version: '0.30.0' }, devices: [] }))
-    routes.set('/features', () => json({}))
+    routes.set('/api/system_stats', () =>
+      json({ system: { comfyui_version: '0.30.0' }, devices: [] })
+    )
+    routes.set('/api/features', () => json({}))
     routes.set('/api/jobs', () => new Response('go away', { status: 404 }))
 
     const caps = await capabilityService.probe('inst-a')
@@ -157,8 +159,8 @@ describe('capabilityService (0.1.10)', () => {
 
   it('caches probes for 30s and invalidate() clears them', async () => {
     const { capabilityService } = await fresh()
-    routes.set('/system_stats', () => json(fullStats))
-    routes.set('/features', () => json({}))
+    routes.set('/api/system_stats', () => json(fullStats))
+    routes.set('/api/features', () => json({}))
     routes.set('/api/jobs', () => json({ jobs: [] }))
 
     const first = await capabilityService.probe('inst-a')
@@ -174,8 +176,8 @@ describe('capabilityService (0.1.10)', () => {
 
   it('cachedForInstance only returns fresh entries for the same instance', async () => {
     const { capabilityService } = await fresh()
-    routes.set('/system_stats', () => json(fullStats))
-    routes.set('/features', () => json({}))
+    routes.set('/api/system_stats', () => json(fullStats))
+    routes.set('/api/features', () => json({}))
     routes.set('/api/jobs', () => json({ jobs: [] }))
     await capabilityService.probe('inst-a')
     expect(capabilityService.cachedForInstance('inst-a')?.version).toBe('0.39.0')
@@ -186,8 +188,8 @@ describe('capabilityService (0.1.10)', () => {
     vi.useFakeTimers({ now: 1_000_000 })
     try {
       const { capabilityService } = await fresh()
-      routes.set('/system_stats', () => json(fullStats))
-      routes.set('/features', () => json({}))
+      routes.set('/api/system_stats', () => json(fullStats))
+      routes.set('/api/features', () => json({}))
       routes.set('/api/jobs', () => json({ jobs: [] }))
       await capabilityService.probe('inst-a')
       expect(capabilityService.cachedForInstance('inst-a')).toBeDefined()
@@ -205,8 +207,8 @@ describe('capabilityService (0.1.10)', () => {
 
   it('probes the assets API via a live request (0.1.14)', async () => {
     const { capabilityService } = await fresh()
-    routes.set('/system_stats', () => json(fullStats))
-    routes.set('/features', () => json({}))
+    routes.set('/api/system_stats', () => json(fullStats))
+    routes.set('/api/features', () => json({}))
     routes.set('/api/jobs', () => json({ jobs: [] }))
     routes.set('/api/assets', () => json({ assets: [], total: 0, has_more: false }))
     const caps = await capabilityService.probe('inst-a')
@@ -215,8 +217,8 @@ describe('capabilityService (0.1.10)', () => {
 
   it('reports assetsApi=false on the 503 disabled-service response', async () => {
     const { capabilityService } = await fresh()
-    routes.set('/system_stats', () => json(fullStats))
-    routes.set('/features', () => json({}))
+    routes.set('/api/system_stats', () => json(fullStats))
+    routes.set('/api/features', () => json({}))
     routes.set('/api/jobs', () => json({ jobs: [] }))
     routes.set('/api/assets', () => json({ error: 'SERVICE_DISABLED' }, 503))
     const caps = await capabilityService.probe('inst-a')
@@ -235,7 +237,7 @@ describe('capabilityService (0.1.10)', () => {
 
   it('caches object_info node attribution and invalidates it', async () => {
     const { capabilityService } = await fresh()
-    routes.set('/object_info', () =>
+    routes.set('/api/object_info', () =>
       json({ KSampler: { python_module: 'custom_nodes.Pack.nodes' } })
     )
     const map = await capabilityService.nodeTypeMap('inst-a')
@@ -253,11 +255,53 @@ describe('capabilityService (0.1.10)', () => {
 
   it('reports assetsApi=false on older builds where the route does not exist', async () => {
     const { capabilityService } = await fresh()
-    routes.set('/system_stats', () => json(fullStats))
-    routes.set('/features', () => json({}))
+    routes.set('/api/system_stats', () => json(fullStats))
+    routes.set('/api/features', () => json({}))
     routes.set('/api/jobs', () => json({ jobs: [] }))
     // No /api/assets route → the mock answers 404.
     const caps = await capabilityService.probe('inst-a')
     expect(caps!.assetsApi).toBe(false)
+  })
+
+  it('probes only /api-prefixed ComfyUI routes (0.50 deprecation)', async () => {
+    const { capabilityService } = await fresh()
+    routes.set('/api/system_stats', () => json(fullStats))
+    routes.set('/api/features', () => json({ flags: { server_boot_id: 'boot-a' } }))
+    routes.set('/api/jobs', () => json({ jobs: [] }))
+    const caps = await capabilityService.probe('inst-a')
+    expect(caps!.bootId).toBe('boot-a')
+    const urls = fetchMock.mock.calls.map((c) => String(c[0]))
+    expect(urls.every((u) => /\/api\/(system_stats|features|jobs|assets)/.test(u))).toBe(true)
+    expect(urls.some((u) => /\/api\/api\//.test(u))).toBe(false)
+  })
+
+  it('clears object_info/version caches when server_boot_id changes after restart', async () => {
+    vi.useFakeTimers({ now: 2_000_000 })
+    try {
+      const { capabilityService } = await fresh()
+      let boot = 'boot-1'
+      routes.set('/api/system_stats', () => json(fullStats))
+      routes.set('/api/features', () => json({ server_boot_id: boot }))
+      routes.set('/api/jobs', () => json({ jobs: [] }))
+      routes.set('/api/object_info', () =>
+        json({ KSampler: { python_module: 'custom_nodes.Pack.nodes' } })
+      )
+      await capabilityService.probe('inst-a')
+      expect(capabilityService.knownVersionForInstance('inst-a')).toBe('0.39.0')
+      expect((await capabilityService.nodeTypeMap('inst-a'))?.types.has('KSampler')).toBe(true)
+
+      boot = 'boot-2'
+      vi.setSystemTime(2_000_000 + 31_000)
+      const after = await capabilityService.probe('inst-a')
+      expect(after!.bootId).toBe('boot-2')
+      expect(capabilityService.knownVersionForInstance('inst-a')).toBe('0.39.0')
+      expect(capabilityService.pythonModuleForTypeCached('inst-a', 'KSampler')).toBeUndefined()
+      await capabilityService.nodeTypeMap('inst-a')
+      expect(
+        fetchMock.mock.calls.filter((c) => String(c[0]).includes('/object_info'))
+      ).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

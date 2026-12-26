@@ -376,7 +376,7 @@ export class MonitorService extends EventEmitter {
     const auth = remoteAuthHeadersForUrl(baseUrl)
     const client = new ComfyApiClient(baseUrl, { headers: auth })
     try {
-      const res = await proxyFetch(`${baseUrl.replace(/\/$/, '')}/queue`, {
+      const res = await proxyFetch(`${baseUrl.replace(/\/$/, '')}/api/queue`, {
         headers: auth,
         timeoutMs: 2000
       })
@@ -531,7 +531,13 @@ export class MonitorService extends EventEmitter {
         // older servers ignore it and keep emitting legacy frames (still parsed).
         try {
           ws.send(
-            JSON.stringify({ type: 'feature_flags', data: { supports_preview_metadata: true } })
+            JSON.stringify({
+              type: 'feature_flags',
+              data: {
+                supports_preview_metadata: true,
+                supports_progress_text_metadata: true
+              }
+            })
           )
         } catch {
           /* negotiation is best-effort */

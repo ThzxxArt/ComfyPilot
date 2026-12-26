@@ -9,6 +9,7 @@
  */
 import { execFile, execFileSync } from 'child_process'
 import type { ChildProcess } from 'child_process'
+import { isChildAlive } from './instance/liveness'
 
 /** True while `pid` exists (EPERM still means it exists). */
 function isAlive(pid: number): boolean {
@@ -28,6 +29,7 @@ function isAlive(pid: number): boolean {
  */
 function waitForGone(child: ChildProcess, pid: number, ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve()
+  if (!isChildAlive(child) || !isAlive(pid)) return Promise.resolve()
   return new Promise((resolve) => {
     let settled = false
     const finish = (): void => {
@@ -38,7 +40,7 @@ function waitForGone(child: ChildProcess, pid: number, ms: number): Promise<void
       resolve()
     }
     const poll = setInterval(() => {
-      if (child.exitCode !== null || !isAlive(pid)) finish()
+      if (!isChildAlive(child) || !isAlive(pid)) finish()
     }, 50)
     const deadline = setTimeout(finish, ms)
     try {
@@ -79,7 +81,7 @@ export function killProcessTree(
         { windowsHide: true, timeout },
         () => {
           try {
-            if (child.exitCode === null) child.kill('SIGKILL')
+            if (isChildAlive(child)) child.kill('SIGKILL')
           } catch {
             /* ignore */
           }
@@ -154,7 +156,7 @@ export function killProcessTree(
       return
     }
     // Graceful first: ask the child to exit, escalate if it ignores us.
-    if (child.exitCode !== null) {
+    if (!isChildAlive(child)) {
       resolve()
       return
     }

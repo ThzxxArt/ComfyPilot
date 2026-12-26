@@ -40,6 +40,12 @@ describe('stripImportedSettingsSecrets', () => {
     expect(() => assertSafeSettingsPatch(patch)).not.toThrow()
   })
 
+  it('rejects control characters in proxy passwords from non-import patches', () => {
+    expect(() =>
+      assertSafeSettingsPatch({ proxy: { enabled: true, host: '127.0.0.1', password: 'a\nb' } })
+    ).toThrow(/proxy\.password/)
+  })
+
   it('tolerates a settings file without a proxy section', () => {
     const { patch } = stripImportedSettingsSecrets({ locale: 'zh-CN' })
     expect(patch.locale).toBe('zh-CN')

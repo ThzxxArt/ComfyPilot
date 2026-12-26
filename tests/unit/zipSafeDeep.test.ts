@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 type LstatResult = {
   isSymbolicLink: () => boolean
   isDirectory: () => boolean
+  isFile: () => boolean
 }
 
 const state = vi.hoisted(() => {
@@ -20,7 +21,8 @@ const state = vi.hoisted(() => {
     defaultLstat: null as LstatResult | Error | null,
     realPathByPath: new Map<string, string>(),
     realpathFails: false,
-    rmThrows: false
+    rmThrows: false,
+    staging: ''
   }
   return { exec, fs }
 })
@@ -100,15 +102,38 @@ vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs')
   // join()/resolve() on win32 produce backslashes; normalize so test keys match
   const norm = (p: string) => String(p).replace(/\\/g, '/').toLowerCase()
+  const logical = (p: string): string => {
+    const n = norm(p)
+    const st = norm(state.fs.staging)
+    if (st && (n === st || n.startsWith(`${st}/`))) {
+      return `/tmp/dest${n.slice(st.length)}`
+    }
+    return n
+  }
+  const dirStat = {
+    isSymbolicLink: () => false,
+    isDirectory: () => true,
+    isFile: () => false
+  }
   return {
     ...actual,
     existsSync: () => true,
+    mkdtempSync: (prefix: string) => {
+      const staged = `${prefix}stage`
+      state.fs.staging = staged
+      return staged
+    },
+    mkdirSync: () => undefined,
+    copyFileSync: () => undefined,
+    renameSync: () => undefined,
     readdirSync: (p: string) => {
-      const listed = state.fs.entriesByPath.get(norm(p))
+      const listed = state.fs.entriesByPath.get(logical(p))
       return (listed ?? state.fs.defaultEntries).slice()
     },
     lstatSync: (p: string) => {
-      const custom = state.fs.lstatByPath.get(norm(p))
+      const key = logical(p)
+      const custom = state.fs.lstatByPath.get(key)
+      if (key === '/tmp/dest' && custom === undefined) return dirStat
       const value = custom ?? state.fs.defaultLstat
       if (value instanceof Error) throw value
       if (value) return value
@@ -116,7 +141,7 @@ vi.mock('fs', async () => {
     },
     realpathSync: (p: string) => {
       if (state.fs.realpathFails) throw new Error('realpath fail')
-      return state.fs.realPathByPath.get(norm(p)) ?? p
+      return state.fs.realPathByPath.get(logical(p)) ?? p
     },
     rmSync: () => {
       if (state.fs.rmThrows) throw new Error('rm fail')
@@ -133,13 +158,13 @@ import {
 } from '../../src/main/services/zipSafe'
 
 function fileStat(): LstatResult {
-  return { isSymbolicLink: () => false, isDirectory: () => false }
+  return { isSymbolicLink: () => false, isDirectory: () => false, isFile: () => true }
 }
 function dirStat(): LstatResult {
-  return { isSymbolicLink: () => false, isDirectory: () => true }
+  return { isSymbolicLink: () => false, isDirectory: () => true, isFile: () => false }
 }
 function linkStat(): LstatResult {
-  return { isSymbolicLink: () => true, isDirectory: () => false }
+  return { isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false }
 }
 
 beforeEach(() => {
@@ -154,6 +179,7 @@ beforeEach(() => {
   state.fs.realPathByPath.clear()
   state.fs.realpathFails = false
   state.fs.rmThrows = false
+  state.fs.staging = ''
   vi.spyOn(process, 'platform', 'get').mockReturnValue('win32')
 })
 
@@ -272,6 +298,34 @@ describe('safeUnzip post-check containment', () => {
     await expect(safeUnzip('z.zip', '/tmp/dest')).resolves.toBeUndefined()
     expect(state.exec.extractCmds.join(' ')).toContain('unzip')
     expect(state.exec.extractCmds.join(' ')).toContain('-d')
+  })
+
+  it('propagates non-missing destination stat errors', async () => {
+    state.fs.defaultLstat = fileStat()
+    state.fs.lstatByPath.set(
+      '/tmp/dest',
+      Object.assign(new Error('EACCES: denied'), { code: 'EACCES' })
+    )
+    await expect(safeUnzip('z.zip', '/tmp/dest')).rejects.toThrow(/EACCES/)
+  })
+
+  it('propagates non-missing staging stat errors during merge', async () => {
+    state.fs.defaultLstat = Object.assign(new Error('EACCES: denied'), { code: 'EACCES' })
+    await expect(safeUnzip('z.zip', '/tmp/dest')).rejects.toThrow(/EACCES/)
+  })
+
+  it('treats ENOTDIR as a vanished path during merge', async () => {
+    state.fs.defaultLstat = Object.assign(new Error('ENOTDIR: not a dir'), { code: 'ENOTDIR' })
+    await expect(safeUnzip('z.zip', '/tmp/dest')).resolves.toBeUndefined()
+  })
+
+  it('rejects unsupported special entries during merge', async () => {
+    state.fs.defaultLstat = {
+      isSymbolicLink: () => false,
+      isDirectory: () => false,
+      isFile: () => false
+    }
+    await expect(safeUnzip('z.zip', '/tmp/dest')).rejects.toThrow(/unsupported entry/i)
   })
 })
 

@@ -45,6 +45,15 @@ describe('modelService.scan (0.1.16 batch write)', () => {
     expect(rec?.category).toBe('checkpoints')
   })
 
+  it('indexes 0.50-era model extensions (.pt2, .sft)', async () => {
+    writeFileSync(join(modelsDir, 'compiled.pt2'), Buffer.from([0, 0, 0, 0, 0, 0, 0, 0]))
+    writeFileSync(join(modelsDir, 'adapter.sft'), Buffer.from([0, 0, 0, 0, 0, 0, 0, 0]))
+    const { modelService } = await import('../../src/main/services/model')
+    const list = await modelService.scan({ roots: [modelsDir], hash: false })
+    expect(list.some((m) => m.fileName === 'compiled.pt2')).toBe(true)
+    expect(list.some((m) => m.fileName === 'adapter.sft')).toBe(true)
+  })
+
   it('follows a symlinked directory that stays inside the scan root', async () => {
     const inside = join(modelsDir, 'inside-models')
     mkdirSync(inside, { recursive: true })

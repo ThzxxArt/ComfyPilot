@@ -19,6 +19,7 @@ const h = vi.hoisted(() => ({
   latest: '9.9.9',
   fail: false,
   emitOnCheck: true,
+  overrideInfo: undefined as unknown,
   listeners: new Map<string, Array<(...a: unknown[]) => void>>(),
   quitCalls: [] as Array<[boolean?, boolean?]>,
   checkCalls: 0
@@ -44,18 +45,38 @@ vi.mock('electron-updater', () => ({
     checkForUpdates: async () => {
       h.checkCalls += 1
       if (h.fail) throw new Error('net down')
+      const files = [
+        {
+          url: 'https://github.com/ThzxxArt/ComfyPilot/releases/download/v9.9.9/ComfyPilot.exe'
+        }
+      ]
+      const info = h.overrideInfo !== undefined ? h.overrideInfo : { version: h.latest, files }
       if (h.emitOnCheck) {
         emit('checking-for-update')
         if (h.latest === APP_VERSION) emit('update-not-available')
-        else emit('update-available', { version: h.latest })
+        else emit('update-available', info)
       }
-      return { updateInfo: { version: h.latest } }
+      return { updateInfo: info }
     },
     quitAndInstall: (isSilent?: boolean, isForceRunAfter?: boolean) => {
       h.quitCalls.push([isSilent, isForceRunAfter])
     }
   }
 }))
+
+const TRUSTED_FILES = [
+  {
+    url: 'https://github.com/ThzxxArt/ComfyPilot/releases/download/v9.9.9/ComfyPilot.exe'
+  }
+]
+
+function trustedFiles(version = '9.9.9'): Array<{ url: string }> {
+  return [
+    {
+      url: `https://github.com/ThzxxArt/ComfyPilot/releases/download/v${version}/ComfyPilot.exe`
+    }
+  ]
+}
 
 function emit(ev: string, ...args: unknown[]): void {
   for (const cb of h.listeners.get(ev) || []) cb(...args)
@@ -67,6 +88,7 @@ function reset(): void {
   h.latest = '9.9.9'
   h.fail = false
   h.emitOnCheck = true
+  h.overrideInfo = undefined
   h.listeners.clear()
   h.quitCalls = []
   h.checkCalls = 0
@@ -139,7 +161,7 @@ describe('self-update stream & install (0.1.13)', () => {
       transferred: 4 * 1024 * 1024,
       total: 10 * 1024 * 1024
     })
-    emit('update-downloaded', { version: '9.9.9' })
+    emit('update-downloaded', { version: '9.9.9', files: trustedFiles() })
 
     // The manual path broadcasts `checking` and the updater's own
     // checking-for-update event confirms it — collapse adjacent dupes but
@@ -168,7 +190,7 @@ describe('self-update stream & install (0.1.13)', () => {
     expect(String(early.error)).toContain('No downloaded update')
 
     await mod.checkAppUpdate()
-    emit('update-downloaded', { version: '9.9.9' })
+    emit('update-downloaded', { version: '9.9.9', files: trustedFiles() })
     const r = await mod.installAppUpdate()
     expect(r.ok).toBe(true)
     // Show the NSIS installer UI, relaunch after install.
@@ -237,14 +259,74 @@ describe('self-update stream & install (0.1.13)', () => {
     expect(r2.status).toBe('not-available')
   })
 
-  it('tolerates an update-available event without a version', async () => {
+  it('tolerates an update-available event without a version but with trusted files', async () => {
     h.packaged = true
     const mod = await import('../../src/main/services/appUpdate')
     await mod.checkAppUpdate() // establishes availableVersion 9.9.9
-    emit('update-available', {})
+    emit('update-available', { files: trustedFiles() })
     const s = mod.getLastAppUpdateStatus()
     expect(s.status).toBe('available')
     expect(s.availableVersion).toBe('9.9.9')
+  })
+
+  it('rejects update-available metadata missing files (fail-closed)', async () => {
+    h.packaged = true
+    const mod = await import('../../src/main/services/appUpdate')
+    await mod.checkAppUpdate()
+    for (const info of [
+      {},
+      { version: '9.9.9' },
+      { version: '9.9.9', files: 'not-an-array' },
+      { version: '9.9.9', files: [] },
+      { version: '9.9.9', files: [{}] },
+      { version: '9.9.9', files: [{ url: '' }] },
+      { version: '9.9.9', files: [{ url: 'ComfyPilot.exe' }] },
+      { version: '9.9.9', files: [{ url: '/ThzxxArt/ComfyPilot/x.exe' }] },
+      { version: '9.9.9', files: [{ url: 'http://github.com/ThzxxArt/ComfyPilot/x.exe' }] },
+      {
+        version: '9.9.9',
+        files: [{ url: 'https://github.com.evil.test/ThzxxArt/ComfyPilot/x.exe' }]
+      },
+      {
+        version: '9.9.9',
+        files: [{ url: 'https://github.com/OtherOrg/ComfyPilot/x.exe' }]
+      },
+      { version: '9.9.9', files: [{ url: null }] },
+      {
+        version: '9.9.9',
+        files: [TRUSTED_FILES[0], { url: 'https://evil.example/x.exe' }]
+      }
+    ]) {
+      emit('update-available', info)
+      const s = mod.getLastAppUpdateStatus()
+      expect(s.status, JSON.stringify(info)).toBe('error')
+      expect(s.error).toMatch(/publisher/i)
+    }
+  })
+
+  it('trust-validates the manual check fallback result before reporting available', async () => {
+    h.packaged = true
+    h.emitOnCheck = false
+    for (const info of [
+      { version: '9.9.9' },
+      { version: '9.9.9', files: [] },
+      { version: '9.9.9', files: [{ url: 'https://evil.example/ComfyPilot-9.9.9.exe' }] },
+      { version: '9.9.9', files: [{ url: 'http://github.com/ThzxxArt/ComfyPilot/x.exe' }] }
+    ]) {
+      vi.resetModules()
+      h.overrideInfo = info
+      const mod = await import('../../src/main/services/appUpdate')
+      const r = await mod.checkAppUpdate()
+      expect(r.status, JSON.stringify(info)).toBe('error')
+      expect(r.error).toMatch(/publisher/i)
+    }
+
+    vi.resetModules()
+    h.overrideInfo = { version: '9.9.9', files: trustedFiles() }
+    const mod = await import('../../src/main/services/appUpdate')
+    const r = await mod.checkAppUpdate()
+    expect(r.status).toBe('available')
+    expect(r.availableVersion).toBe('9.9.9')
   })
 
   it('rejects an update published outside the ComfyPilot GitHub repository', async () => {

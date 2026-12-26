@@ -1,5 +1,5 @@
-import { existsSync, statSync } from 'fs'
-import { join } from 'path'
+import { existsSync, realpathSync, statSync } from 'fs'
+import { dirname, join } from 'path'
 import { clipboard, shell } from 'electron'
 import type {
   ComfyInstanceConfig,
@@ -171,6 +171,55 @@ function assertApprovedInstancePath(path: string, id?: string): void {
   )
 }
 
+function realpathOrInput(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+
+/**
+ * 0.2.7 WP2: `env.probe` must not execute an arbitrary interpreter just by
+ * naming a `Scripts/python.exe` or `bin/python` inside a renderer-supplied
+ * `venvPath`. The venv must be an instance's configured/own venv, live inside
+ * an approved instance/picked root, and the interpreter it resolves to must
+ * pass the normal executable gate.
+ */
+function assertSafeEnvProbeOptions(opts: { pythonPath?: string; venvPath?: string }): void {
+  if (!opts || typeof opts !== 'object' || Array.isArray(opts)) {
+    throw new Error('env.probe expects an object')
+  }
+  if (opts.pythonPath !== undefined && typeof opts.pythonPath !== 'string') {
+    throw new Error('pythonPath must be a string')
+  }
+  if (opts.venvPath !== undefined && typeof opts.venvPath !== 'string') {
+    throw new Error('venvPath must be a string')
+  }
+  const pythonPath = opts.pythonPath || ''
+  const venvPath = opts.venvPath || ''
+  if (pythonPath) assertApprovedExecutable(pythonPath, 'pythonPath')
+  if (!venvPath) return
+
+  const configs = loadInstanceConfigs()
+  const container = configs.find(
+    (c) => c.path && resolveInsideAnyRoot(venvPath, [c.path, dirname(c.path)])
+  )
+  assertApprovedVenvPath(venvPath, container?.path)
+
+  const winPython = join(venvPath, 'Scripts', 'python.exe')
+  const unixPython = join(venvPath, 'bin', 'python')
+  const probePython = existsSync(winPython) ? winPython : existsSync(unixPython) ? unixPython : ''
+  if (!probePython) return
+  const ownStoredVenv = configs.some(
+    (c) => c.venvPath && normalizeForCompare(c.venvPath) === normalizeForCompare(venvPath)
+  )
+  const picked = pathCapabilities.covers(venvPath, 'write')
+  if (!ownStoredVenv && !picked) {
+    assertApprovedExecutable(probePython, 'venvPath interpreter')
+  }
+}
+
 export function createInstanceHandlers(ctx: IpcContext) {
   return {
     list: wrap(() => instanceService.list()),
@@ -216,7 +265,18 @@ export function createInstanceHandlers(ctx: IpcContext) {
       if (!partial || typeof partial !== 'object' || Array.isArray(partial)) {
         throw new Error('instance.patch expects an object')
       }
-      const merged = { ...existing, ...partial } as ComfyInstanceConfig
+      for (const key of ['path', 'pythonPath', 'venvPath'] as const) {
+        if (
+          Object.prototype.hasOwnProperty.call(partial, key) &&
+          (partial as Record<string, unknown>)[key] !== undefined
+        ) {
+          throw new Error(`instance.patch cannot modify ${key}`)
+        }
+      }
+      // 0.2.7 WP2: validate launchProfile/extraArgs against the STORED
+      // instance's real path — never a path supplied in the patch request.
+      const storedPath = realpathOrInput(existing.path)
+      const merged = { ...existing, ...partial, path: storedPath } as ComfyInstanceConfig
       assertSafeLaunchConfig(merged)
       return instanceService.patch(safeId, partial)
     }),
@@ -451,7 +511,7 @@ export function createInstanceHandlers(ctx: IpcContext) {
 
     // env
     probe: wrap((opts: { pythonPath: string; venvPath?: string }) => {
-      if (opts?.pythonPath) assertApprovedExecutable(opts.pythonPath, 'pythonPath')
+      assertSafeEnvProbeOptions(opts)
       return envService.probe(opts)
     }),
     createVenv: wrap((req: EnvCreateRequest) => {

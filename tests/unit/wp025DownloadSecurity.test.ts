@@ -63,6 +63,16 @@ describe('model.download extension policy (0.2.5 WP10 / S1+S2)', () => {
     ).rejects.toThrow(/non-model download extension/i)
   })
 
+  it.each(['model.pt2', 'adapter.sft'])('accepts 0.50 model extension %s', async (fileName) => {
+    const task = await modelService.download({
+      url: `https://example.com/${fileName}`,
+      destDir: models,
+      fileName
+    })
+    expect(task.fileName).toBe(fileName)
+    expect(modelService.cancelDownload(task.id)).toBe(true)
+  })
+
   it('still refuses a destination outside the model roots', async () => {
     const outside = join(root, 'outside')
     mkdirSync(outside)

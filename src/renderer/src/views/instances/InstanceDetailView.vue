@@ -50,7 +50,7 @@ import AttentionAccelerationCard from '@/components/AttentionAccelerationCard.vu
 import { useI18n } from 'vue-i18n'
 import { isNoiseLogLine } from '@shared/logLine'
 import type { AttentionSelfTestResult, InstanceStartupIssues } from '@shared/types'
-import type { AttentionPackageId } from '@shared/attention'
+import type { AttentionInstallableId } from '@shared/attention'
 import type {
   ComfyInstanceInfo,
   ComfyLogLine,
@@ -259,9 +259,10 @@ const managerBusy = ref(false)
 async function loadManagerInfo(targetId = id.value): Promise<void> {
   if (!targetId) return
   try {
-    managerInfo.value = await ipc('instance.managerInfo', targetId)
+    const info = await ipc('instance.managerInfo', targetId)
+    if (id.value === targetId) managerInfo.value = info
   } catch {
-    managerInfo.value = null
+    if (id.value === targetId) managerInfo.value = null
   }
 }
 
@@ -270,7 +271,8 @@ async function setManagerLevel(level: import('@shared/types').ManagerSecurityLev
   if (!target) return
   managerBusy.value = true
   try {
-    managerInfo.value = await ipc('instance.setManagerSecurity', target.id, level)
+    const info = await ipc('instance.setManagerSecurity', target.id, level)
+    if (instance.value?.id === target.id) managerInfo.value = info
     message.success(t('instance.managerSaved'))
   } catch (err) {
     message.error(err instanceof Error ? err.message : String(err))
@@ -631,29 +633,33 @@ const probingEnv = ref(false)
 const fixingPip = ref(false)
 const attentionSelfTest = ref<AttentionSelfTestResult | null>(null)
 const attentionTesting = ref(false)
-const attentionInstalling = ref<AttentionPackageId | ''>('')
+const attentionInstalling = ref<AttentionInstallableId | ''>('')
 
 async function probeEnvNow(): Promise<void> {
-  if (!instance.value) return
+  const target = instance.value
+  if (!target || probingEnv.value) return
   probingEnv.value = true
   try {
-    envProbeResult.value = await ipc('instance.probeEnv', instance.value.id)
+    const result = await ipc('instance.probeEnv', target.id)
+    if (instance.value?.id === target.id) envProbeResult.value = result
   } catch (err) {
-    message.error(err instanceof Error ? err.message : String(err))
+    if (instance.value?.id === target.id) {
+      message.error(err instanceof Error ? err.message : String(err))
+    }
   } finally {
     probingEnv.value = false
   }
 }
 
-async function installAttention(id: AttentionPackageId): Promise<void> {
+async function installAttention(id: AttentionInstallableId): Promise<void> {
   const target = instance.value
   if (!target || attentionInstalling.value) return
   attentionInstalling.value = id
   try {
     const r = await startRecipe(target.id, id)
     if (r.ok) {
-      attentionSelfTest.value = null
-      if (envProbeResult.value) void probeEnvNow()
+      if (instance.value?.id === target.id) attentionSelfTest.value = null
+      if (envProbeResult.value && instance.value?.id === target.id) void probeEnvNow()
     } else if (!r.cancelled && r.error) {
       message.error(r.error)
     }
@@ -680,13 +686,17 @@ async function runAttentionSelfTest(): Promise<void> {
   }
 }
 
-async function patchLaunchProfile(profile: LaunchProfile): Promise<void> {
+async function patchLaunchProfile(patch: Partial<LaunchProfile>): Promise<void> {
   const target = instance.value
   if (!target) return
+  const profile: LaunchProfile = { ...(target.launchProfile || {}), ...patch }
   try {
     await ipc('instance.patch', target.id, { launchProfile: profile })
     if (instance.value?.id === target.id) {
       instance.value = { ...instance.value, launchProfile: profile }
+      // Keep the profile-tab draft in sync with card toggles so a later Save
+      // cannot silently revert them (and without clobbering other draft edits).
+      profileDraft.value = { ...profileDraft.value, ...patch }
       message.success(t('attention.saved'))
       if (instanceRunning.value) message.info(t('launchArgs.restartToApply'))
     }
@@ -696,23 +706,22 @@ async function patchLaunchProfile(profile: LaunchProfile): Promise<void> {
 }
 
 async function setSageAttention(active: boolean): Promise<void> {
-  const target = instance.value
-  if (!target) return
-  const profile: LaunchProfile = {
-    ...(target.launchProfile || {}),
-    attention: active ? 'sage' : 'default'
-  }
-  await patchLaunchProfile(profile)
+  if (!instance.value) return
+  const current = instance.value.launchProfile?.attention || 'default'
+  if (active) await patchLaunchProfile({ attention: 'sage' })
+  else if (current === 'sage') await patchLaunchProfile({ attention: 'default' })
+}
+
+async function setCkAttention(active: boolean): Promise<void> {
+  if (!instance.value) return
+  const current = instance.value.launchProfile?.attention || 'default'
+  if (active) await patchLaunchProfile({ attention: 'ck' })
+  else if (current === 'ck') await patchLaunchProfile({ attention: 'default' })
 }
 
 async function setXformersDisabled(disabled: boolean): Promise<void> {
-  const target = instance.value
-  if (!target) return
-  const profile: LaunchProfile = {
-    ...(target.launchProfile || {}),
-    disableXformers: disabled
-  }
-  await patchLaunchProfile(profile)
+  if (!instance.value) return
+  await patchLaunchProfile({ disableXformers: disabled })
 }
 
 async function fixPipNow(): Promise<void> {
@@ -1324,6 +1333,8 @@ watch(
     logLevelFilter.value = 'all'
     envProbeResult.value = null
     attentionSelfTest.value = null
+    managerInfo.value = null
+    managerBusy.value = false
     tab.value = initialTab()
     void refresh()
   }
@@ -1847,6 +1858,7 @@ watch(
                 @self-test="runAttentionSelfTest"
                 @install="installAttention"
                 @toggle-sage="setSageAttention"
+                @toggle-ck="setCkAttention"
                 @toggle-xformers="setXformersDisabled"
               />
 

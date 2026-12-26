@@ -1,5 +1,111 @@
 # Changelog
 
+## 0.2.7 — 2026-12-27
+
+> ComfyUI 0.50 alignment plus data-boundary hardening.
+> **No data migration:** `schemaVersion` remains 2; 0.2.6 data loads as-is.
+
+### Added
+
+- ComfyUI 0.50 launch profile fields: `--max-concurrent-workflows N` (integer >=
+  1, 0.48+) and the optional second `--cache-ram` inactive threshold; the
+  static catalog now carries per-flag `since` versions.
+- Comfy Kitchen (INT8 attention) in the instance-detail Attention card: package
+  status, `--use-ck-attention` launch switch, and an in-venv self-test that
+  verifies `comfy_kitchen.int8_attention_is_available()` and runs a small INT8
+  attention kernel. Spark attention is documented as a workflow node (Model
+  Sparse Attention), not a launch flag.
+- `InstanceCapabilities.bootId` from `/api/features.server_boot_id` (0.47+);
+  a changed boot id invalidates cached `/api/object_info` node definitions and
+  last-online version facts.
+- 3D Gaussian splat output classification (`.spz`, `.splat`, `.ksplat`) and
+  `.pt2`/`.sft` model extensions (with `.pt2`/`.sft` accepted by download
+  policy).
+- Manager 4.7 install/upgrade pin (matching ComfyUI 0.50's
+  `manager_requirements.txt`), plus correct pre-4.4 version warnings.
+- New regression tests for every security/behaviour change, including malicious
+  backup manifests, zip staging canaries, corrupt `.part` resumes, signal exits,
+  multi-instance updater metadata, and symlinked capabilities.
+
+### Changed
+
+- All ComfyUI REST clients use the `/api` prefix (v0.50 deprecates unprefixed
+  routes); `/ws` and static pages remain unprefixed. Monitor WS feature
+  negotiation also advertises `supports_progress_text_metadata`.
+- Launch-argument validation/warnings understand `--flag=value` forms, integer
+  rules (`--max-concurrent-workflows`, `--cache-lru`, etc.), and per-flag
+  version gates.
+- Update metadata (journal, archive TOFU pins, provenance marker) is isolated
+  per instance instead of sharing the parent directory; stable update flows no
+  longer leave git detached HEAD breaking a later nightly check/update.
+- Rollback restores the pre-update provenance marker (version/channel/date),
+  and journal rollback restores the pre-update node snapshot when available.
+- Instance detail Attention toggles synchronize the profile draft, and stale
+  async responses are ignored across instance switches; terminal update/repair
+  events clear `updating`/`repairing` flags and stale batch/log events are
+  filtered by batch/run id.
+- Documentation and i18n updated for ComfyUI 0.50 / Manager 4.7; missing doctor
+  check/suggestion keys were added and English security copy now matches the
+  “ComfyPilot install policy” semantics.
+
+### Fixed
+
+- `pythonMigration` no longer deletes the original venv when archiving the old
+  venv fails; abort/rollback only cleans the newly-created venv. Env marker
+  rewrites preserve existing ComfyUI provenance fields, and a busy env lock no
+  longer leaves repair permanently stuck.
+- Backup restore hardens `pythonPath` (rejecting bare commands, pseudo
+  interpreter paths and control characters), validates restored model records
+  against trusted local model roots + extensions, drops backup-supplied API
+  keys, and no longer trusts backup-provided `modelScanRoots` as model roots.
+- Model delete/move/batch-rename revalidate DB paths against trusted model
+  roots and refuse symlink escapes; `assertSafeDestDir` resolves the nearest
+  existing ancestor.
+- `safeUnzip` extracts to a fresh staging directory, validates before moving
+  into the destination, rejects/sanitizes symlinks, caps entry count, and never
+  deletes pre-existing caller files on failure. `zipWrite` fixes name
+  collisions/control names, partial writes and temp naming.
+- Model downloads: HTTP 416 promotes a `.part` only with a matching SHA-256 or
+  known total size; truncated/windowed 206 responses restart cleanly; recursive
+  retries keep the live AbortController; write-stream errors are handled;
+  unknown-length completions no longer claim length verification.
+- Updater: torch reinstall no longer has `pipIndex` override the selected torch
+  index; `UpdateAbortedNoTreeChange` only skips rollback when the tree is truly
+  unchanged; zip nightly checks handle semantic-version provenance; stable git
+  updates can switch back to nightly; archive temp files/pins are cleaned
+  atomically.
+- App self-update trust checks are fail-closed (missing/invalid files arrays,
+  non-HTTPS or untrusted hosts are rejected, including manual-check fallback).
+- Path capabilities reject existing/dangling symlink write targets and
+  symlinked parents; instance-scoped grants require a matching instance id.
+- IPC: `instance.patch` cannot change path fields or validate with a spoofed
+  path; `env.probe` validates venv/interpreter approval; imported settings
+  cannot set an unapproved aria2 path; proxy passwords reject control chars.
+- Process liveness now treats signal-killed children (`signalCode` set,
+  `exitCode: null`) as exited across lifecycle/health/selfcheck/process-tree,
+  and early start failures settle `waitReady` waiters.
+- Attention self-test distinguishes installed-but-failing imports, includes
+  Comfy Kitchen, and sanitizes fallback errors; env probe no longer truncates
+  package lists at 200/300 entries.
+- `pipVersion` marker evaluation fixes `python_version` (`3.13`, not `3.13.18`)
+  and `and`/`or` precedence.
+- Startup issues parser handles prefixed/ANSI Import-times lines, continues
+  past failed packs, preserves `Cannot import ...: No module named 'x'`, and
+  filters only genuinely optional modules.
+- Workflow conversion preserves PrimitiveNode values, supports object
+  `widgets_values`, distinguishes muted vs bypass, rejects empty `nodes:[]`
+  and unsupported subgraph definitions explicitly; workflow remove is confined
+  to library/instance workflow roots, rename handles case-only renames, export
+  README strips local source paths, and PNG graph selection is consistent.
+- Node-pack install gate: Registry/Manager sources can no longer smuggle an
+  arbitrary repository/url from the renderer; status lookups fail closed where
+  policy requires. Install failures clean up unregistered directories and
+  uninstall reports failure instead of deleting the DB row silently.
+- Dependencies: bumped `ws` to 8.23.4, `vue-i18n` to 11.6.0 and `vite` to 8.4.6
+  for published high/critical advisories; the production high-severity npm
+  audit check passes (the remaining semver moderate advisory is in
+  electron-updater's pinned `~7.7.3` range).
+
 ## 0.2.6 — 2026-11-22
 
 > Attention accelerators become a first-class, testable feature.

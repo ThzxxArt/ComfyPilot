@@ -30,6 +30,8 @@ const launchProfileSchema = z
     tempDirectory: s.optional(),
     previewsDirectory: s.optional(),
     cacheRam: z.number().optional(),
+    cacheRamInactive: z.number().optional(),
+    maxConcurrentWorkflows: z.number().int().min(1).optional(),
     cudaDevice: s.optional(),
     frontendVersion: s.optional()
   })

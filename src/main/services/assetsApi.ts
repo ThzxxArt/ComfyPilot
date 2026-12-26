@@ -18,6 +18,7 @@ import type { OutputAssetMatch } from '@shared/types'
 import { loadInstanceConfigs } from './db'
 import { instanceBaseUrl } from './capabilities'
 import { lookupPromptWorkflowLink } from './workflow'
+import { proxyFetch } from './proxy'
 
 interface RawAsset {
   id?: unknown
@@ -35,11 +36,19 @@ function toMatch(raw: RawAsset, baseUrl: string): OutputAssetMatch | null {
   if (!id) return null
   const jobId = typeof raw.job_id === 'string' && raw.job_id ? raw.job_id : undefined
   const tags = Array.isArray(raw.tags) ? raw.tags.map(String) : []
+  const origin = new URL(baseUrl).origin
   let previewUrl: string | undefined
   if (typeof raw.preview_url === 'string' && raw.preview_url) {
-    previewUrl = raw.preview_url.startsWith('http')
-      ? raw.preview_url
-      : `${baseUrl}${raw.preview_url.startsWith('/') ? '' : '/'}${raw.preview_url}`
+    if (/^https?:\/\//i.test(raw.preview_url)) {
+      try {
+        // Never hand the renderer an arbitrary external preview URL.
+        if (new URL(raw.preview_url).origin === origin) previewUrl = raw.preview_url
+      } catch {
+        previewUrl = undefined
+      }
+    } else {
+      previewUrl = `${baseUrl}${raw.preview_url.startsWith('/') ? '' : '/'}${raw.preview_url}`
+    }
   }
   // Resolve the prompt id through the local sidecar (read-only convenience).
   const link = jobId ? lookupPromptWorkflowLink(jobId) : undefined
@@ -72,7 +81,11 @@ export async function matchAssetsByFileName(
   try {
     const baseUrl = instanceBaseUrl(cfg)
     const url = `${baseUrl}/api/assets?limit=10&name_contains=${encodeURIComponent(fileName)}`
-    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
+    // Go through the configured proxy (same as every other ComfyUI call).
+    const res = await proxyFetch(url, {
+      timeoutMs,
+      signal: AbortSignal.timeout(timeoutMs)
+    })
     if (!res.ok) return null
     const data = (await res.json()) as { assets?: unknown }
     const list = Array.isArray(data.assets) ? (data.assets as RawAsset[]) : []

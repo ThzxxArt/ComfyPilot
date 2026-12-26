@@ -282,6 +282,11 @@ describe('IPC context helpers', () => {
     ).toThrow(/inside/)
     pathCapabilities.issue(join(h.root, 'picked'), 'write', 'picker')
     expect(() => assertApprovedVenvPath(join(h.root, 'picked'), h.configs[0].path)).not.toThrow()
+    // A venv explicitly stored on an instance is approved even outside its root.
+    const priorConfigs = h.configs
+    h.configs = [{ ...h.configs[0], venvPath: join(h.root, 'stored-venv') }]
+    expect(() => assertApprovedVenvPath(join(h.root, 'stored-venv'))).not.toThrow()
+    h.configs = priorConfigs
 
     expect(() => assertApprovedVenvBase('')).toThrow(/Invalid/)
     expect(() => assertApprovedVenvBase('a\0b')).toThrow(/Invalid/)

@@ -8,13 +8,14 @@
  *   instance in `migration-failed` (never silently runs 3.12).
  */
 import { execFile } from 'child_process'
-import { existsSync, renameSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, renameSync, rmSync } from 'fs'
 import { dirname, join } from 'path'
 import { promisify } from 'util'
 import type { ComfyInstanceConfig, TorchChannel } from '@shared/types'
 import { loadInstanceConfigs, upsertInstanceConfig } from './db'
 import { findInRuntimes, bootstrapService } from './bootstrap'
 import { envService, installRequirements } from './env'
+import { mergeEnvMarker } from './envMarker'
 import { acquireEnvLock } from './envLock'
 import { resolveTorchIndex } from './installer'
 
@@ -215,13 +216,29 @@ export async function migrateInstancePython(
     // 2. Archive the old venv. Never delete it before the new one is verified.
     const archivedVenv = `${venvPath}.pre-313-${new Date().toISOString().replace(/[:.]/g, '-')}`
     let archived = false
+    /**
+     * True once the path is free for (or being populated by) THIS migration.
+     * The catch path may only delete `venvPath` when this is true — otherwise
+     * `venvPath` is still the user's original environment (P0 data-loss fix).
+     */
+    let createdVenv = false
     try {
       if (existsSync(venvPath)) {
-        renameSync(venvPath, archivedVenv)
+        try {
+          renameSync(venvPath, archivedVenv)
+        } catch (archiveErr) {
+          throw new Error(
+            `Could not archive the old venv ${venvPath} to ${archivedVenv}: ${
+              archiveErr instanceof Error ? archiveErr.message : String(archiveErr)
+            }. The original environment was left untouched.`
+          )
+        }
         archived = true
       }
       checkAbort()
-      // 3. Create the 3.13 venv.
+      // 3. Create the 3.13 venv. From here on a partial `venvPath` belongs to
+      // this migration and may be cleaned up on failure.
+      createdVenv = true
       await execFileAsync(basePython, ['-m', 'venv', venvPath], {
         timeout: 5 * 60 * 1000,
         windowsHide: true,
@@ -247,21 +264,15 @@ export async function migrateInstancePython(
       checkAbort()
 
       // 5. Only now write the config + EnvMarker. A stale marker from the old
-      // 3.12 era would block the next launch with ENV_MISMATCH.
+      // 3.12 era would block the next launch with ENV_MISMATCH. Merge into the
+      // existing marker so torchChannel/comfyVersion/comfyZipSha256 survive.
       try {
-        writeFileSync(
-          join(dirname(config.path), '.comfypilot-env.json'),
-          JSON.stringify(
-            {
-              venvPath,
-              pythonPath: newPython,
-              pythonVersion: parsedNewVersion,
-              migratedAt: Date.now()
-            },
-            null,
-            2
-          )
-        )
+        mergeEnvMarker(join(dirname(config.path), '.comfypilot-env.json'), {
+          venvPath,
+          pythonPath: newPython,
+          pythonVersion: parsedNewVersion,
+          migratedAt: Date.now()
+        })
       } catch {
         warnings.push('could not update .comfypilot-env.json')
       }
@@ -285,8 +296,13 @@ export async function migrateInstancePython(
       }
     } catch (err) {
       // Restore the old environment and keep the instance blocked but intact.
+      // P0 data-loss fix: `venvPath` is only deletable when THIS migration
+      // created it. If archiving failed, `createdVenv` is false and the
+      // original venv at `venvPath` must stay untouched.
       try {
-        if (existsSync(venvPath)) rmSync(venvPath, { recursive: true, force: true })
+        if (createdVenv && existsSync(venvPath)) {
+          rmSync(venvPath, { recursive: true, force: true })
+        }
         if (archived && existsSync(archivedVenv)) renameSync(archivedVenv, venvPath)
       } catch {
         warnings.push('could not restore the archived venv automatically')

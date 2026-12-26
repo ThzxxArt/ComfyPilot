@@ -36,8 +36,15 @@ import {
 import { resolveEffectiveInstance } from '@shared/instanceLayout'
 import { resolveReadTarget, resolveActiveTarget } from './target'
 import { ComfyApiClient } from './comfyApi'
-import { assertSafeRelativeFilename, isPathInside } from './security'
+import { assertSafeRelativeFilename, realpathUnderAnyRoot } from './security'
 import { LruCache } from './lru'
+import {
+  applySeedToPrompt,
+  isApiPrompt,
+  subgraphWorkflowError,
+  toApiPrompt,
+  type ApiPrompt
+} from './workflowConvert'
 
 // ---------- PNG metadata ----------
 
@@ -119,10 +126,79 @@ export function readPngTextMetaFromFile(filePath: string): Record<string, unknow
 
 function parseWorkflowJson(raw: string): Record<string, unknown> | null {
   try {
-    return JSON.parse(raw) as Record<string, unknown>
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return parsed as Record<string, unknown>
   } catch {
     return null
   }
+}
+
+// ---------- PNG workflow/prompt selection ----------
+// ComfyUI PNGs embed up to two graphs: `prompt` (the API prompt that was
+// executed) and `workflow` (the editable UI graph). Selection is unified here
+// so every caller has a clear priority and fallback:
+//   - editable/analysis code (import, scan, export, fingerprint): UI `workflow`
+//     first, then API `prompt`
+//   - execution code (buildApiPrompt, queue): API `prompt` first (validated by
+//     conversion), then UI `workflow`
+
+export type PngWorkflowSource = 'workflow' | 'prompt'
+
+export interface PngGraphCandidate {
+  source: PngWorkflowSource
+  graph: Record<string, unknown>
+}
+
+function parseEmbeddedGraph(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return null
+    return parseWorkflowJson(raw)
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>
+  }
+  return null
+}
+
+/** Parsed PNG graph candidates in the requested priority order (invalid JSON skipped). */
+export function pngGraphCandidates(
+  meta: Record<string, unknown>,
+  prefer: PngWorkflowSource = 'workflow'
+): PngGraphCandidate[] {
+  const order: PngWorkflowSource[] =
+    prefer === 'prompt' ? ['prompt', 'workflow'] : ['workflow', 'prompt']
+  const out: PngGraphCandidate[] = []
+  for (const source of order) {
+    const graph = parseEmbeddedGraph(meta[source])
+    if (graph) out.push({ source, graph })
+  }
+  return out
+}
+
+function looksLikeComfyWorkflow(graph: Record<string, unknown>, seen = new Set<object>()): boolean {
+  if (seen.has(graph)) return false
+  seen.add(graph)
+  if (Array.isArray(graph.nodes)) return graph.nodes.length > 0
+  if (isApiPrompt(graph)) return true
+  if (graph.prompt && typeof graph.prompt === 'object' && !Array.isArray(graph.prompt)) {
+    if (looksLikeComfyWorkflow(graph.prompt as Record<string, unknown>, seen)) return true
+  }
+  if (graph.workflow && typeof graph.workflow === 'object' && !Array.isArray(graph.workflow)) {
+    if (looksLikeComfyWorkflow(graph.workflow as Record<string, unknown>, seen)) return true
+  }
+  return false
+}
+
+/** Select the preferred usable graph from PNG text metadata. */
+export function selectPngGraph(
+  meta: Record<string, unknown>,
+  prefer: PngWorkflowSource = 'workflow'
+): Record<string, unknown> | null {
+  for (const candidate of pngGraphCandidates(meta, prefer)) {
+    if (looksLikeComfyWorkflow(candidate.graph)) return candidate.graph
+  }
+  return null
 }
 
 // ---------- Analyze ----------
@@ -300,36 +376,53 @@ function analyzeParsedGraph(parsed: Record<string, unknown> | null): ParsedWorkf
  * Accepts: UI graph `{nodes:[...]}`, API prompt `{id:{class_type,inputs}}`,
  * or the common wrappers `{workflow:...}` / `{prompt:...}`.
  */
-function assertComfyWorkflow(graph: Record<string, unknown>): void {
-  const check = (g: Record<string, unknown>): boolean => {
-    if (Array.isArray(g.nodes)) return true
-    const values = Object.values(g)
-    if (
-      values.length > 0 &&
-      values.every((v) => {
-        const n = v as { class_type?: string; inputs?: unknown }
-        return n && typeof n === 'object' && typeof n.class_type === 'string' && n.inputs != null
-      })
-    ) {
-      return true
-    }
-    if (
-      g.workflow &&
-      typeof g.workflow === 'object' &&
-      check(g.workflow as Record<string, unknown>)
-    ) {
-      return true
-    }
-    if (g.prompt && typeof g.prompt === 'object' && check(g.prompt as Record<string, unknown>)) {
-      return true
-    }
-    return false
+type WorkflowShapeCheck = { ok: true } | { ok: false; empty?: boolean; error?: string }
+
+function checkComfyWorkflowShape(g: Record<string, unknown>): WorkflowShapeCheck {
+  if (Array.isArray(g.nodes)) {
+    return g.nodes.length > 0 ? { ok: true } : { ok: false, empty: true }
   }
-  if (!check(graph)) {
-    throw new Error(
+  const values = Object.values(g)
+  if (
+    values.length > 0 &&
+    values.every((v) => {
+      const n = v as { class_type?: string; inputs?: unknown }
+      return n && typeof n === 'object' && typeof n.class_type === 'string' && n.inputs != null
+    })
+  ) {
+    return { ok: true }
+  }
+  if (g.workflow && typeof g.workflow === 'object' && !Array.isArray(g.workflow)) {
+    const wf = checkComfyWorkflowShape(g.workflow as Record<string, unknown>)
+    if (wf.ok) return wf
+    if (g.prompt && typeof g.prompt === 'object' && !Array.isArray(g.prompt)) {
+      const pr = checkComfyWorkflowShape(g.prompt as Record<string, unknown>)
+      if (pr.ok) return pr
+    }
+    return wf
+  }
+  if (g.prompt && typeof g.prompt === 'object' && !Array.isArray(g.prompt)) {
+    return checkComfyWorkflowShape(g.prompt as Record<string, unknown>)
+  }
+  return {
+    ok: false,
+    error:
       'Not a ComfyUI workflow: expected a UI graph {nodes:[…]} or an API prompt {id:{class_type,inputs}}'
-    )
   }
+}
+
+function assertComfyWorkflow(graph: Record<string, unknown>): void {
+  const subErr = subgraphWorkflowError(graph)
+  if (subErr) throw new Error(subErr)
+  const shape = checkComfyWorkflowShape(graph)
+  if (shape.ok) return
+  if (shape.empty) {
+    throw new Error('UI workflow is empty: nodes[] must contain at least one node')
+  }
+  throw new Error(
+    shape.error ||
+      'Not a ComfyUI workflow: expected a UI graph {nodes:[…]} or an API prompt {id:{class_type,inputs}}'
+  )
 }
 
 function analyzeFile(full: string, ext: string): ParsedWorkflow {
@@ -339,13 +432,7 @@ function analyzeFile(full: string, ext: string): ParsedWorkflow {
   }
   // PNG: extract meta, prefer embedded workflow (UI) then prompt (API)
   const textMeta = readPngTextMetaFromFile(full)
-  let graph: Record<string, unknown> | null = null
-  if (textMeta.workflow) {
-    graph = parseWorkflowJson(String(textMeta.workflow))
-  }
-  if (!graph && textMeta.prompt) {
-    graph = parseWorkflowJson(String(textMeta.prompt))
-  }
+  const graph = selectPngGraph(textMeta, 'workflow')
   const base = analyzeParsedGraph(graph)
   const heuristicSeed =
     typeof base.params.heuristicSeed === 'number' ? base.params.heuristicSeed : undefined
@@ -601,12 +688,27 @@ export class WorkflowService {
     let graph: Record<string, unknown>
     if (ext === '.png') {
       const meta = readPngTextMetaFromFile(path)
-      const raw = String(meta.workflow || meta.prompt || '')
-      const parsed = raw ? parseWorkflowJson(raw) : null
-      if (!parsed) {
+      const candidates = pngGraphCandidates(meta, 'workflow')
+      if (!candidates.length) {
         throw new Error('Not a ComfyUI workflow: this PNG has no embedded workflow/prompt metadata')
       }
-      graph = parsed
+      let chosen: Record<string, unknown> | null = null
+      let firstError: unknown = null
+      for (const candidate of candidates) {
+        try {
+          assertComfyWorkflow(candidate.graph)
+          chosen = candidate.graph
+          break
+        } catch (e) {
+          if (!firstError) firstError = e
+        }
+      }
+      if (!chosen) {
+        throw firstError instanceof Error
+          ? firstError
+          : new Error('Not a ComfyUI workflow: this PNG has no embedded workflow/prompt metadata')
+      }
+      graph = chosen
     } else {
       const parsed = parseWorkflowJson(readFileSync(path, 'utf-8'))
       if (!parsed) {
@@ -754,8 +856,38 @@ export class WorkflowService {
     const dir = dirname(rec.path)
     const dest = join(dir, `${safe}${ext}`)
     if (dest !== rec.path) {
-      if (existsSync(dest)) throw new Error('Target name already exists')
-      if (existsSync(rec.path)) renameSync(rec.path, dest)
+      const caseOnly = rec.path.toLowerCase() === dest.toLowerCase()
+      if (existsSync(dest)) {
+        const sameFile =
+          caseOnly && (resolveSame(rec.path, dest) || sameFileIdentity(rec.path, dest))
+        if (!sameFile) throw new Error('Target name already exists')
+      }
+      if (existsSync(rec.path)) {
+        if (caseOnly) {
+          // Case-only renames are no-ops/collisions on case-insensitive
+          // filesystems. Route through a unique temp name so the new casing
+          // is persisted; roll back if the second step fails.
+          const stamp = `${process.pid}.${Date.now()}`
+          let tmp = join(dir, `.${basename(rec.path)}.${stamp}.rename-tmp`)
+          let n = 0
+          while (existsSync(tmp)) {
+            tmp = join(dir, `.${basename(rec.path)}.${stamp}.${n++}.rename-tmp`)
+          }
+          renameSync(rec.path, tmp)
+          try {
+            renameSync(tmp, dest)
+          } catch (e) {
+            try {
+              renameSync(tmp, rec.path)
+            } catch {
+              /* best-effort rollback */
+            }
+            throw e
+          }
+        } else {
+          renameSync(rec.path, dest)
+        }
+      }
     }
     // KEEP the original record id — changing it would orphan
     // batch.items[].workflowId and output_assets.workflowId references.
@@ -785,26 +917,43 @@ export class WorkflowService {
     const all = listWorkflows()
     const rec = all.find((w) => w.id === id)
     if (!rec) return false
-    const library = this.libraryRoot()
     const isExternal = rec.origin === 'external'
     // External files are never ours to delete.
     const deleteSource = isExternal ? false : opts?.deleteSource !== false
 
-    if (deleteSource && rec.path) {
-      const inLibrary = rec.origin === 'library' && isPathInside(rec.path, library)
-      const inInstance = rec.origin === 'instance'
-      if (inLibrary || inInstance) {
-        try {
-          if (existsSync(rec.path)) unlinkSync(rec.path)
-        } catch {
-          /* keep going — DB row still removed */
-        }
-        // 0.2.0: do NOT delete a same-folder `.json`/`.png` counterpart.
-        // The old "legacy pair" heuristic removed a separate workflow the user
-        // had saved next to this one. Only the record's own file is deleted.
+    if (deleteSource && rec.path && existsSync(rec.path)) {
+      // 0.2.7 (WP4): a DB row is not authorisation to unlink an arbitrary
+      // path. Only files that resolve inside the workflow library or a known
+      // instance workflows directory may be deleted.
+      const roots = this.deletableWorkflowRoots()
+      const real = realpathUnderAnyRoot(rec.path, roots)
+      if (!real) throw new Error('Blocked deleting a workflow outside the workflow roots')
+      try {
+        unlinkSync(real)
+      } catch (e) {
+        throw new Error(
+          `Failed to delete workflow file: ${rec.path}: ${e instanceof Error ? e.message : String(e)}`
+        )
       }
+      // 0.2.0: do NOT delete a same-folder `.json`/`.png` counterpart.
+      // The old "legacy pair" heuristic removed a separate workflow the user
+      // had saved next to this one. Only the record's own file is deleted.
     }
     return dbDeleteWorkflow(id)
+  }
+
+  /** Roots owned by ComfyPilot/instances that `remove()` may unlink from. */
+  private deletableWorkflowRoots(): string[] {
+    const roots: string[] = [this.libraryRoot()]
+    for (const inst of loadInstanceConfigs()) {
+      try {
+        const root = resolveEffectiveInstance(inst).dirs.workflows
+        if (root) roots.push(root)
+      } catch {
+        /* ignore malformed instance config */
+      }
+    }
+    return roots
   }
 
   /** Zip the workflow (json preferred, else png) + optional notes into destDir. */
@@ -824,8 +973,7 @@ export class WorkflowService {
     let tmpJson: string | null = null
     if (rec.format === 'png') {
       const meta = readPngTextMetaFromFile(rec.path)
-      const raw = String(meta.workflow || meta.prompt || '')
-      const parsed = raw ? parseWorkflowJson(raw) : null
+      const parsed = selectPngGraph(meta, 'workflow')
       if (parsed) {
         // Write the extracted JSON to a temp dir — NOT the export target —
         // so the library root is never polluted with stray .json files.
@@ -849,8 +997,7 @@ export class WorkflowService {
           `Name: ${rec.name}\n` +
           `Version: ${rec.version}\n` +
           `Nodes: ${rec.nodeCount}\n` +
-          `Tags: ${(rec.tags || []).join(', ') || '(none)'}\n` +
-          (rec.sourcePath ? `Source: ${rec.sourcePath}\n` : '')
+          `Tags: ${(rec.tags || []).join(', ') || '(none)'}\n`
       }
     ])
     // Clean up the temp extraction directory.
@@ -1009,35 +1156,38 @@ export class WorkflowService {
   }
 
   /**
+   * Load an executable API prompt from a workflow file. PNGs prefer the API
+   * `prompt` chunk (validated by conversion) and fall back to the UI `workflow`
+   * chunk when the prompt is missing or unusable.
+   */
+  private buildExecutionPrompt(workflowPath: string): ApiPrompt {
+    const ext = extname(workflowPath).toLowerCase()
+    if (ext === '.png') {
+      const meta = readPngTextMetaFromFile(workflowPath)
+      const candidates = pngGraphCandidates(meta, 'prompt')
+      if (!candidates.length) throw new Error('Cannot parse workflow prompt')
+      let lastError: unknown = null
+      for (const candidate of candidates) {
+        try {
+          return toApiPrompt(candidate.graph)
+        } catch (e) {
+          lastError = e
+        }
+      }
+      throw lastError instanceof Error ? lastError : new Error('Cannot parse workflow prompt')
+    }
+    const rawJson = parseWorkflowJson(readFileSync(workflowPath, 'utf-8'))
+    if (!rawJson) throw new Error('Cannot parse workflow prompt')
+    return toApiPrompt(rawJson)
+  }
+
+  /**
    * Parse a workflow file (JSON or PNG-embedded) into an API prompt WITHOUT
    * submitting anything — the preflight path (0.1.12 WP6) uses this to compare
    * node class types against the instance's /object_info.
    */
   async buildApiPrompt(workflowPath: string): Promise<Record<string, unknown>> {
-    let rawJson: unknown = null
-    const ext = extname(workflowPath).toLowerCase()
-    if (ext === '.png') {
-      const meta = readPngTextMetaFromFile(workflowPath)
-      if (meta.prompt) {
-        try {
-          rawJson = JSON.parse(String(meta.prompt))
-        } catch {
-          rawJson = null
-        }
-      }
-      if (!rawJson && meta.workflow) {
-        try {
-          rawJson = JSON.parse(String(meta.workflow))
-        } catch {
-          rawJson = null
-        }
-      }
-    } else {
-      rawJson = parseWorkflowJson(readFileSync(workflowPath, 'utf-8'))
-    }
-    if (!rawJson) throw new Error('Cannot parse workflow prompt')
-    const { toApiPrompt } = await import('./workflowConvert')
-    return toApiPrompt(rawJson)
+    return this.buildExecutionPrompt(workflowPath)
   }
 
   async queue(opts: {
@@ -1060,31 +1210,7 @@ export class WorkflowService {
     // Same effective URL as the launch path — IPv6 and argv overrides included.
     const url = remote ? remote.baseUrl.replace(/\/+$/, '') : resolveEffectiveInstance(inst!).url
 
-    let rawJson: unknown = null
-    const ext = extname(opts.workflowPath).toLowerCase()
-    if (ext === '.png') {
-      const meta = readPngTextMetaFromFile(opts.workflowPath)
-      if (meta.prompt) {
-        try {
-          rawJson = JSON.parse(String(meta.prompt))
-        } catch {
-          rawJson = null
-        }
-      }
-      if (!rawJson && meta.workflow) {
-        try {
-          rawJson = JSON.parse(String(meta.workflow))
-        } catch {
-          rawJson = null
-        }
-      }
-    } else {
-      rawJson = parseWorkflowJson(readFileSync(opts.workflowPath, 'utf-8'))
-    }
-    if (!rawJson) throw new Error('Cannot parse workflow prompt')
-
-    const { toApiPrompt, applySeedToPrompt } = await import('./workflowConvert')
-    let prompt = toApiPrompt(rawJson)
+    let prompt = this.buildExecutionPrompt(opts.workflowPath)
     if (opts.seed != null) prompt = applySeedToPrompt(prompt, opts.seed)
 
     const client = new ComfyApiClient(url, {
@@ -1244,6 +1370,17 @@ function resolveSame(a: string, b: string): boolean {
     const fold = process.platform === 'win32' || process.platform === 'darwin'
     const key = (p: string) => (fold ? p.toLowerCase() : p)
     return key(a) === key(b)
+  } catch {
+    return false
+  }
+}
+
+/** True when two existing paths refer to the same inode/file (case alias). */
+function sameFileIdentity(a: string, b: string): boolean {
+  try {
+    const sa = statSync(a)
+    const sb = statSync(b)
+    return sa.dev === sb.dev && sa.ino !== 0 && sa.ino === sb.ino
   } catch {
     return false
   }

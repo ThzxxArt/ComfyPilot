@@ -322,6 +322,7 @@ import {
   escapeForSh,
   resolveRuntimesPythonSync
 } from '../../src/main/services/instance'
+import { capabilityService } from '../../src/main/services/capabilities'
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -380,15 +381,19 @@ function register(...list: Array<ComfyInstanceConfig | Record<string, unknown>>)
   for (const c of list) h.state.instances.push({ ...(c as Record<string, unknown>) })
 }
 
+function isApiStatsUrl(url: string): boolean {
+  return String(url).endsWith('/api/system_stats')
+}
+
 function okStats(url: string): Promise<unknown> {
-  if (String(url).includes('/system_stats')) {
+  if (isApiStatsUrl(url)) {
     return Promise.resolve({ ok: true, json: async () => ({ system: { os: 'x' } }) })
   }
   return Promise.resolve({ ok: false, json: async () => ({}) })
 }
 
 function failFetch(url: string): Promise<unknown> {
-  if (String(url).includes('/system_stats')) {
+  if (isApiStatsUrl(url)) {
     return Promise.reject(new Error('ECONNREFUSED'))
   }
   return Promise.resolve({ ok: false, json: async () => ({}) })
@@ -1416,6 +1421,30 @@ describe('probeEnv()', () => {
     expect(probe.errors.length).toBeGreaterThan(0)
   })
 
+  it('returns the complete package list even above 200 packages', async () => {
+    register(cfg({ id: 'many', pythonPath: 'C:/py/python.exe' }))
+    h.state.execHandler = (_cmd, args) => {
+      if (args[0] === '--version') return { stdout: 'Python 3.13.18' }
+      if (args[0] === '-c') {
+        return { stdout: JSON.stringify({ torch: '2.14.1+cu130', cuda: '13.0' }) }
+      }
+      if (args[0] === '-m' && args[1] === 'pip' && args[2] === '--version') {
+        return { stdout: 'pip 25.0' }
+      }
+      if (args[0] === '-m') {
+        return {
+          stdout: JSON.stringify(
+            Array.from({ length: 240 }, (_, i) => ({ name: `pkg-${i}`, version: '1.0' }))
+          )
+        }
+      }
+      return { stdout: '' }
+    }
+    const probe = await svc.probeEnv('many')
+    expect(probe.packages).toHaveLength(241) // 240 listed + torch
+    expect(probe.packages.some((p) => p.name === 'pkg-239')).toBe(true)
+  })
+
   it('uses bare python when the instance id is unknown', async () => {
     h.state.execHandler = (_cmd, args) => {
       if (args[0] === '--version') return { stdout: 'Python 3.9' }
@@ -1444,7 +1473,8 @@ describe('attentionSelfTest()', () => {
             cudaVersion: '13.0',
             cudaAvailable: true,
             sageattention: { installed: true, version: '2.2.0', ok: true },
-            xformers: { installed: false, version: '', ok: false, error: 'missing' }
+            xformers: { installed: false, version: '', ok: false, error: 'missing' },
+            comfyKitchen: { installed: true, version: '0.2.45', ok: true }
           })
         }
       }
@@ -1453,9 +1483,11 @@ describe('attentionSelfTest()', () => {
     const out = await svc.attentionSelfTest('attn')
     expect(out.ok).toBe(true)
     expect(out.sageattention.version).toBe('2.2.0')
+    expect(out.comfyKitchen).toMatchObject({ installed: true, ok: true, version: '0.2.45' })
     expect(out.xformers.installed).toBe(false)
     expect(script).toContain('from sageattention import sageattn')
     expect(script).toContain('from xformers.ops import memory_efficient_attention')
+    expect(script).toContain('int8_attention_is_available')
   })
 
   it('returns a failed result for an unknown instance', async () => {
@@ -1611,7 +1643,7 @@ describe('start()', () => {
     expect(info.lastError).toMatch(/already in use/)
   })
 
-  it('spawns and becomes ready when /system_stats returns system keys', async () => {
+  it('spawns and becomes ready when /api/system_stats returns system keys', async () => {
     register(cfg({ id: 'ok' }))
     h.state.fetchImpl = okStats
     const info = await svc.start('ok')
@@ -1624,20 +1656,50 @@ describe('start()', () => {
     expect(svc.getLogs('ok').some((l) => l.message.includes('ComfyUI ready'))).toBe(true)
   })
 
-  it('accepts /system_stats that only has devices', async () => {
+  it('probes /api/system_stats and never the deprecated unprefixed route', async () => {
+    register(cfg({ id: 'api-prefix' }))
+    const spy = vi.spyOn(capabilityService, 'probe').mockResolvedValue(null)
+    const seen: string[] = []
+    h.state.fetchImpl = (url) => {
+      seen.push(String(url))
+      return okStats(url)
+    }
+    try {
+      const info = await svc.start('api-prefix')
+      expect(info.status).toBe('running')
+      expect(seen).toEqual(['http://127.0.0.1:8188/api/system_stats'])
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('adopts on a busy port only when /api/system_stats answers', async () => {
+    register(cfg({ id: 'api-adopt' }))
+    h.state.portsInUse.add(8188)
+    const seen: string[] = []
+    h.state.fetchImpl = (url) => {
+      seen.push(String(url))
+      return okStats(url)
+    }
+    const info = await svc.start('api-adopt', { adoptExternal: true })
+    expect(info.status).toBe('running')
+    expect(seen).toEqual(['http://127.0.0.1:8188/api/system_stats'])
+  })
+
+  it('accepts /api/system_stats that only has devices', async () => {
     register(cfg({ id: 'dev' }))
     h.state.fetchImpl = (url) =>
-      String(url).includes('/system_stats')
+      isApiStatsUrl(String(url))
         ? Promise.resolve({ ok: true, json: async () => ({ devices: [] }) })
         : Promise.resolve({ ok: false, json: async () => ({}) })
     const info = await svc.start('dev')
     expect(info.status).toBe('running')
   })
 
-  it('ignores /system_stats JSON without system/devices keys', async () => {
+  it('ignores /api/system_stats JSON without system/devices keys', async () => {
     register(cfg({ id: 'junk' }))
     h.state.fetchImpl = (url) =>
-      String(url).includes('/system_stats')
+      isApiStatsUrl(String(url))
         ? Promise.resolve({ ok: true, json: async () => ({ hello: 1 }) })
         : Promise.resolve({ ok: false, json: async () => ({}) })
     const info = await svc.start('junk')
@@ -1645,10 +1707,10 @@ describe('start()', () => {
     expect(info.status).toBe('starting')
   })
 
-  it('ignores /system_stats JSON parse failures', async () => {
+  it('ignores /api/system_stats JSON parse failures', async () => {
     register(cfg({ id: 'badjson' }))
     h.state.fetchImpl = (url) =>
-      String(url).includes('/system_stats')
+      isApiStatsUrl(String(url))
         ? Promise.resolve({
             ok: true,
             json: async () => {
@@ -1681,6 +1743,21 @@ describe('start()', () => {
     await expect(svc.start('spawnfail')).rejects.toThrow(/spawn ENOENT/)
     expect(svc.list()[0].status).toBe('error')
     expect(svc.list()[0].lastError).toBe('spawn ENOENT')
+  })
+
+  it('settles waitReady waiters and records error when start rejects early', async () => {
+    register(cfg({ id: 'early-fail', extraArgs: ['--cache-none', '--high-ram'] }))
+    const startP = svc.start('early-fail')
+    const startAssertion = expect(startP).rejects.toMatchObject({ code: 'LAUNCH_ARGS_INVALID' })
+    const waitP = svc.waitReady('early-fail', 2500)
+    await startAssertion
+    const waited = await waitP
+    expect(waited.ready).toBe(false)
+    expect(waited.error).toBeTruthy()
+    expect(waited.error).not.toMatch(/did not become ready/)
+    const info = svc.list().find((i) => i.id === 'early-fail')!
+    expect(info.status).toBe('error')
+    expect(info.lastError).toBe(waited.error)
   })
 
   it('classifies stdout/stderr lines by severity', async () => {
@@ -1730,6 +1807,20 @@ describe('start()', () => {
     const info = await svc.start('wait-in-start')
     expect(info.status).toBe('running')
     expect(h.state.spawnCount).toBe(1)
+  })
+
+  it('does not treat a signal-killed existing child (exitCode null) as alive', async () => {
+    register(cfg({ id: 'sig-stale' }))
+    h.state.fetchImpl = failFetch
+    await svc.start('sig-stale')
+    const oldChild = childOf(svc, 'sig-stale')
+    oldChild.exitCode = null
+    oldChild.signalCode = 'SIGKILL'
+    h.state.fetchImpl = okStats
+    const info = await svc.start('sig-stale')
+    expect(info.status).toBe('running')
+    expect(h.state.spawnCount).toBe(2)
+    expect(childOf(svc, 'sig-stale')).not.toBe(oldChild)
   })
 
   it('ignores a stale child exit after a newer generation is live', async () => {
@@ -1957,6 +2048,35 @@ describe('stop()', () => {
     expect(info.exited).toBe(true)
   })
 
+  it.each(['SIGTERM', 'SIGKILL'])(
+    'treats a %s-killed child (exitCode null) as exited without waiting',
+    async (sig) => {
+      vi.useFakeTimers()
+      try {
+        const id = `stop-signal-${sig}`
+        register(cfg({ id }))
+        h.state.fetchImpl = okStats
+        const startP = svc.start(id)
+        await vi.advanceTimersByTimeAsync(250)
+        await startP
+        const child = childOf(svc, id)
+        h.state.childIgnoresKill = true
+        // Signal death on POSIX/Windows: exitCode stays null, signalCode set.
+        child.exitCode = null
+        child.signalCode = sig
+        const stopP = svc.stop(id)
+        await vi.advanceTimersByTimeAsync(0)
+        const info = await stopP
+        expect(info.exited).toBe(true)
+        expect(info.status).toBe('stopped')
+        expect(child.killSignals).toEqual([])
+      } finally {
+        h.state.childIgnoresKill = false
+        vi.useRealTimers()
+      }
+    }
+  )
+
   it('warns instead of killing when stopping an adopted external process', async () => {
     register(cfg({ id: 'ext' }))
     h.state.portsInUse.add(8188)
@@ -2026,6 +2146,27 @@ describe('forceKill()', () => {
     expect(info.exited).toBe(false)
     expect(svc.list()[0].status).toBe('error')
   })
+
+  it.each(['SIGKILL', 'SIGTERM'])(
+    'treats a %s-killed child (exitCode null) as exited',
+    async (sig) => {
+      const id = `fk-signal-${sig}`
+      register(cfg({ id }))
+      h.state.fetchImpl = okStats
+      await svc.start(id)
+      const child = childOf(svc, id)
+      h.state.childIgnoresKill = true
+      // Simulate the real signal-exit shape: exitCode null, signalCode set.
+      child.exitCode = null
+      child.signalCode = sig
+      const info = await svc.forceKill(id)
+      expect(info.exited).toBe(true)
+      expect(info.status).toBe('stopped')
+      expect(svc.list()[0].status).toBe('stopped')
+      expect(child.exitCode).toBeNull()
+      h.state.childIgnoresKill = false
+    }
+  )
 
   it('kills an owned PID from the ledger when the child handle is gone', async () => {
     const instance = cfg({ id: 'ledger-kill' })
@@ -2482,6 +2623,32 @@ describe('runStartupSelfCheck (0.1.10)', () => {
     await expect(svc.runStartupSelfCheck('sc-busy')).rejects.toThrow(/main\.py not found/)
     await expect(svc.runStartupSelfCheck('missing')).rejects.toThrow(/Instance not found/)
   })
+
+  it.each(['SIGKILL', 'SIGTERM'])(
+    'does not treat a %s-killed child (exitCode null) as a running instance',
+    async (sig) => {
+      const id = `sc-signal-${sig}`
+      register(cfg({ id }))
+      write(join(COMFY, 'main.py'), 'x')
+      const rt = svc.ensureRuntime(cfg({ id }))
+      rt.process = { exitCode: null, signalCode: sig } as never
+      const seenArgs: string[][] = []
+      h.state.execHandler = (_cmd, args) => {
+        seenArgs.push([...args])
+        if (args.includes('--quick-test-for-ci')) return { stdout: 'ok\n' }
+        return { stdout: '' }
+      }
+      const result = await svc.runStartupSelfCheck(id)
+      expect(result.ok).toBe(true)
+      const checkCall = seenArgs.find((a) => a.includes('--quick-test-for-ci'))!
+      expect(checkCall).not.toContain('--port')
+      const logs = svc.getLogs(id).map((l) => l.message)
+      expect(logs.some((m) => m.includes('instance keeps running'))).toBe(false)
+      expect(logs.some((m) => m.includes('Startup self-check:'))).toBe(true)
+      rt.process = undefined
+      h.state.execHandler = null
+    }
+  )
 })
 
 describe('startAll concurrency (0.1.11)', () => {
@@ -3097,6 +3264,12 @@ describe('waitReady and sweep edge branches', () => {
     expect(timeout.error).toMatch(/did not become ready/)
     expect(Date.now() - started).toBeLessThan(1000)
     expect(rt.readyWaiters).toHaveLength(0)
+
+    rt.status = 'stopped'
+    rt.process = { pid: 1, exitCode: null, signalCode: 'SIGKILL', kill: () => undefined } as never
+    const stoppedSignal = await svc.waitReady('wait-edge', 60_000)
+    expect(stoppedSignal.ready).toBe(false)
+    expect(stoppedSignal.error).toMatch(/not running/)
   })
 
   it('kills a verified orphan on POSIX and uses taskkill on win32', async () => {

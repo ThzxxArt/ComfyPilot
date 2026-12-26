@@ -38,6 +38,21 @@ describe('assertSafeSettingsPatch — proxy', () => {
       assertSafeSettingsPatch({ proxy: { enabled: true, host: 'a;b', port: 7890 } })
     ).toThrow(/illegal characters/)
   })
+
+  it('rejects control characters/newlines in proxy.password', () => {
+    for (const password of ['pass\nword', 'pass\rword', 'a\0b', 'tab\there', 'del\x7f']) {
+      expect(() =>
+        assertSafeSettingsPatch({
+          proxy: { enabled: true, host: '127.0.0.1', port: 7890, password }
+        })
+      ).toThrow(/proxy\.password/)
+    }
+    expect(() =>
+      assertSafeSettingsPatch({
+        proxy: { enabled: true, host: '127.0.0.1', port: 7890, password: 'p@ss word!' }
+      })
+    ).not.toThrow()
+  })
 })
 
 describe('isAllowedListenHost / list', () => {

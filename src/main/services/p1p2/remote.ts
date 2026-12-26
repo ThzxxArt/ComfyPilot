@@ -23,7 +23,7 @@ export class RemoteService {
       ? { Authorization: `Bearer ${remote.apiKey}` }
       : {}
     try {
-      const res = await fetch(`${remote.baseUrl.replace(/\/$/, '')}/system_stats`, {
+      const res = await fetch(`${remote.baseUrl.replace(/\/$/, '')}/api/system_stats`, {
         headers,
         signal: AbortSignal.timeout(4000)
       })
@@ -32,7 +32,7 @@ export class RemoteService {
       let queueRunning = 0
       let queuePending = 0
       try {
-        const queueRes = await fetch(`${remote.baseUrl.replace(/\/$/, '')}/queue`, {
+        const queueRes = await fetch(`${remote.baseUrl.replace(/\/$/, '')}/api/queue`, {
           headers,
           signal: AbortSignal.timeout(3000)
         })
