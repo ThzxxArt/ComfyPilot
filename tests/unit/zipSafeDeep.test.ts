@@ -100,8 +100,13 @@ vi.mock('child_process', async () => {
 
 vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs')
-  // join()/resolve() on win32 produce backslashes; normalize so test keys match
-  const norm = (p: string) => String(p).replace(/\\/g, '/').toLowerCase()
+  // join()/resolve() on win32 produce backslashes and prepend the host drive
+  // to `/tmp/dest`; normalize both so the same keys match on Linux and Windows.
+  const norm = (p: string) =>
+    String(p)
+      .replace(/\\/g, '/')
+      .toLowerCase()
+      .replace(/^[a-z]:(?=\/tmp\/dest(?:$|\/))/, '')
   const logical = (p: string): string => {
     const n = norm(p)
     const st = norm(state.fs.staging)

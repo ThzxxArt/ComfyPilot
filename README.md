@@ -27,7 +27,7 @@
   <img src="https://img.shields.io/badge/Electron-45-47848F?style=for-the-badge&logo=electron&logoColor=white" alt="Electron 45">
   <img src="https://img.shields.io/badge/Vue-3-42B883?style=for-the-badge&logo=vuedotjs&logoColor=white" alt="Vue 3">
   <img src="https://img.shields.io/badge/TypeScript-6-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript 6">
-  <img src="https://img.shields.io/badge/tests-2726%20passing-22C55E?style=for-the-badge&logo=vitest&logoColor=white" alt="2726 tests passing">
+  <img src="https://img.shields.io/badge/tests-2727%20passing-22C55E?style=for-the-badge&logo=vitest&logoColor=white" alt="2727 tests passing">
   <img src="https://img.shields.io/badge/coverage-92.6%25%20lines-8B5CF6?style=for-the-badge&logo=codecov&logoColor=white" alt="Coverage: 92.6% lines">
 </p>
 
@@ -222,8 +222,8 @@ flowchart TB
 
 | 维度         | 现状                                                                                                                                         |
 | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| **测试**     | **2726 用例 / 210 文件**；含 `@vue/test-utils` 全页面挂载、preload 桥、Electron 主入口、IPC 域、任务中心与全组件冒烟。                       |
-| **覆盖率**   | statements **91.18%** · branches **85.20%** · functions **88.29%** · lines **92.56%**                                                        |
+| **测试**     | **2727 用例 / 210 文件**；含 `@vue/test-utils` 全页面挂载、preload 桥、Electron 主入口、IPC 域、任务中心与全组件冒烟。                       |
+| **覆盖率**   | statements **91.19%** · branches **85.20%** · functions **88.32%** · lines **92.57%**                                                        |
 | **覆盖分母** | **全部运行时源码**：`src/main`、`src/preload`、`src/shared`、`src/renderer/src`；仅排除 `.d.ts` 与真实 Electron E2E 覆盖的 `bootstrap.cjs`。 |
 | **CI**       | Ubuntu + Windows 双平台；Node 24.19.0 固定；typecheck / lint / format / i18n / 硬编码 / 行为占比 / 正反例 / coverage / build / asar / E2E。  |
 | **E2E**      | 真实 Electron 启动、preload 桥、一次真实 IPC、渲染层 console 错误置红。                                                                      |
@@ -269,7 +269,7 @@ npm run dev
 | ------------------------ | ---------------------------------- |
 | `npm run typecheck`      | `vue-tsc` + 主进程 `tsc`           |
 | `npm run typecheck:test` | 测试源码 tsc（CI 门禁）            |
-| `npm run test`           | 单元 + 集成（2726 用例）           |
+| `npm run test`           | 单元 + 集成（2727 用例）           |
 | `npm run test:coverage`  | 覆盖率 + 全局阈值 + 每文件 ratchet |
 | `npm run test:e2e`       | 真实 Electron 冒烟（需先 build）   |
 | `npm run lint:check`     | ESLint 只检查（CI 门禁）           |

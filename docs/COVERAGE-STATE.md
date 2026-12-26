@@ -7,12 +7,12 @@ has been released from this tree.
 
 Latest full `npm run test:coverage` result (2026-12-27):
 
-- Statements: **91.18%** (26074 / 28594)
-- Branches: **85.20%** (17732 / 20810)
-- Functions: **88.29%** (5136 / 5817)
-- Lines: **92.56%** (23048 / 24899)
+- Statements: **91.19%** (26084 / 28604)
+- Branches: **85.20%** (17741 / 20821)
+- Functions: **88.32%** (5138 / 5817)
+- Lines: **92.57%** (23059 / 24908)
 
-- Test run: **210 files / 2726 cases passed**.
+- Test run: **210 files / 2727 cases passed**.
 - Global thresholds: all four metrics are >= 85%.
 - Per-file ratchet: OK — 187 files compared; 6 new source/test-covered files
   accepted at the >= 30% lines new-file floor.

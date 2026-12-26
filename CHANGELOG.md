@@ -62,9 +62,13 @@
   roots and refuse symlink escapes; `assertSafeDestDir` resolves the nearest
   existing ancestor.
 - `safeUnzip` extracts to a fresh staging directory, validates before moving
-  into the destination, rejects/sanitizes symlinks, caps entry count, and never
-  deletes pre-existing caller files on failure. `zipWrite` fixes name
-  collisions/control names, partial writes and temp naming.
+  into the destination, never deletes pre-existing caller files on failure,
+  caps entry count/size, and rejects POSIX symlink/special-file entries from
+  the central directory on every platform. Windows extraction calls the .NET
+  `ZipFile.ExtractToDirectory` API with `ErrorActionPreference=Stop` so a
+  cmdlet failure cannot silently succeed with an empty staging directory.
+  `zipWrite` fixes name collisions/control names, partial writes and temp
+  naming.
 - Model downloads: HTTP 416 promotes a `.part` only with a matching SHA-256 or
   known total size; truncated/windowed 206 responses restart cleanly; recursive
   retries keep the live AbortController; write-stream errors are handled;

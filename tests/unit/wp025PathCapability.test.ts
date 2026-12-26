@@ -39,6 +39,7 @@ import { PathCapabilityStore, pathCapabilities } from '../../src/main/services/p
 import { isOwnRendererUrl } from '../../src/main/services/rendererEntry'
 
 let root = ''
+const normPath = (p: string): string => p.replace(/\\/g, '/')
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'cp-caps-'))
@@ -90,12 +91,15 @@ describe('PathCapability (0.2.5 WP10)', () => {
     const linkOutside = join(approved, 'link-outside.txt')
     const dangling = join(approved, 'dangling.txt')
     const linkInside = join(approved, 'link-inside.txt')
-    symlinkSync(outsideFile, linkOutside)
-    symlinkSync(join(outside, 'missing-target.txt'), dangling)
-    symlinkSync(insideFile, linkInside)
     const linkDir = join(approved, 'linked-dir')
-    symlinkSync(outside, linkDir)
-
+    try {
+      symlinkSync(outsideFile, linkOutside)
+      symlinkSync(join(outside, 'missing-target.txt'), dangling)
+      symlinkSync(insideFile, linkInside)
+      symlinkSync(outside, linkDir)
+    } catch {
+      return // Windows without symlink privilege
+    }
     pathCapabilities.issue(approved, 'write', 'picker')
     // Existing regular files and new files stay writable.
     expect(pathCapabilities.covers(insideFile, 'write')).toBe(true)
@@ -121,8 +125,8 @@ describe('PathCapability (0.2.5 WP10)', () => {
     expect(pathCapabilities.covers(join(dir, 'a.bin'), 'write', { instanceId: 'inst-b' })).toBe(
       false
     )
-    expect(pathCapabilities.rootsFor('write')).not.toContain(dir)
-    expect(pathCapabilities.rootsFor('write', { instanceId: 'inst-a' })).toContain(dir)
+    expect(pathCapabilities.rootsFor('write')).not.toContain(normPath(dir))
+    expect(pathCapabilities.rootsFor('write', { instanceId: 'inst-a' })).toContain(normPath(dir))
 
     // Global capabilities (no instanceId) remain valid with or without one.
     const globalDir = join(root, 'global-scope')
@@ -138,7 +142,11 @@ describe('PathCapability (0.2.5 WP10)', () => {
     const real = join(root, 'real')
     const link = join(root, 'link')
     mkdirSync(real)
-    symlinkSync(real, link)
+    try {
+      symlinkSync(real, link)
+    } catch {
+      return // Windows without symlink privilege
+    }
     expect(() => PathCapabilityStore.assertNotSymlinkRoot(link)).toThrow(/symlink/i)
     expect(() => PathCapabilityStore.assertNotSymlinkRoot(real)).not.toThrow()
   })

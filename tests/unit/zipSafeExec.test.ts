@@ -85,7 +85,7 @@ vi.mock('fs', async () => {
 import { findZipSlipEntry, assertZipSafe, safeUnzip } from '../../src/main/services/zipSafe'
 
 function buildCentralZip(
-  entries: Array<{ name: string; size?: number }>,
+  entries: Array<{ name: string; size?: number; externalAttrs?: number }>,
   opts?: {
     declaredEntries?: number
     cdOffset?: number
@@ -102,6 +102,7 @@ function buildCentralZip(
     c.writeUInt16LE(20, 6)
     c.writeUInt32LE(entry.size ?? 1, 24)
     c.writeUInt16LE(name.length, 28)
+    c.writeUInt32LE((entry.externalAttrs ?? 0) >>> 0, 38)
     name.copy(c, 46)
     return c
   })
@@ -209,6 +210,24 @@ describe('zipSafe with mocked exec', () => {
     centralState.openFails = false
     centralState.buffer = buildCentralZip([{ name: 'ok.txt' }])
     centralState.readFails = true
+    await expect(assertZipSafe('x.zip')).resolves.toBeUndefined()
+  })
+
+  it('rejects Unix symlink and special-file entries from the central directory', async () => {
+    listState.stdout = 'link\nfifo\nok.txt\ndir/\n'
+    centralState.buffer = buildCentralZip([
+      { name: 'link', externalAttrs: (0o120777 << 16) >>> 0 },
+      { name: 'fifo', externalAttrs: (0o010644 << 16) >>> 0 }
+    ])
+    await expect(assertZipSafe('x.zip')).rejects.toThrow(/symlink entry: link/i)
+
+    centralState.buffer = buildCentralZip([{ name: 'fifo', externalAttrs: (0o010644 << 16) >>> 0 }])
+    await expect(assertZipSafe('x.zip')).rejects.toThrow(/unsupported special entry: fifo/i)
+
+    centralState.buffer = buildCentralZip([
+      { name: 'ok.txt', externalAttrs: (0o100644 << 16) >>> 0 },
+      { name: 'dir/', externalAttrs: (0o040755 << 16) >>> 0 }
+    ])
     await expect(assertZipSafe('x.zip')).resolves.toBeUndefined()
   })
 

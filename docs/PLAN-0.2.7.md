@@ -126,12 +126,12 @@
 
 ## 5. 验证结果（2026-12-27）
 
-- 测试：**210 文件 / 2726 用例通过**。
+- 测试：**210 文件 / 2727 用例通过**。
 - 覆盖率（全量运行时口径，不排除 `.vue`，无 istanbul ignore / coverage:accept / 阈值下降）：
-  - Statements：**91.18%**（26074 / 28594）
-  - Branches：**85.20%**（17732 / 20810）
-  - Functions：**88.29%**（5136 / 5817）
-  - Lines：**92.56%**（23048 / 24899）
+  - Statements：**91.19%**（26084 / 28604）
+  - Branches：**85.20%**（17741 / 20821）
+  - Functions：**88.32%**（5138 / 5817）
+  - Lines：**92.57%**（23059 / 24908）
 - 逐文件 ratchet：**OK，187 文件比较，6 个新文件按 ≥30% 行门槛接受**。
 - `test:behavior`：**97.3%**（目标 ≥90%）。
 - `typecheck` / `typecheck:test` / `lint:check` / `format:check` / `check-version` / `check-i18n` / `check-hardcoded-zh` / `check-csp` / `check-test-polarity`：通过（见最终 `test:all` 记录）。

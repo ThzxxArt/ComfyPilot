@@ -125,7 +125,7 @@ describe('safeUnzip staging (0.2.7 WP3)', () => {
     expect(readdirSync(root).filter((n) => n.includes('.unzip-'))).toEqual([])
   })
 
-  it('keeps pre-existing destDir contents intact when post-extract validation fails', async () => {
+  it('keeps pre-existing destDir contents intact when archive validation fails', async () => {
     const root = tempRoot()
     const outside = join(root, 'outside.txt')
     writeFileSync(outside, 'secret')
@@ -233,7 +233,6 @@ describe('safeUnzip staging (0.2.7 WP3)', () => {
   })
 
   it('rejects a staging-tree symlink before copying anything into the destination', () => {
-    if (process.platform === 'win32') return
     const root = tempRoot()
     const staging = join(root, 'staging')
     const dest = join(root, 'dest')

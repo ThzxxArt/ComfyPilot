@@ -32,6 +32,7 @@ export const MAX_ZIP_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
 async function listZipEntriesRaw(zipPath: string): Promise<string[]> {
   if (process.platform === 'win32') {
     const ps = [
+      "$ErrorActionPreference='Stop'",
       'Add-Type -AssemblyName System.IO.Compression.FileSystem',
       `$z=[System.IO.Compression.ZipFile]::OpenRead('${zipPath.replace(/'/g, "''")}')`,
       '$z.Entries | ForEach-Object { $_.FullName }',
@@ -92,9 +93,14 @@ export function findZipSlipEntry(entries: string[]): string | null {
  * archives (ZIP64, mocks, non-zip test fixtures) fall back to the external
  * listing checks rather than failing open on the path checks.
  */
-function inspectZipCentralDirectory(
-  zipPath: string
-): { entries: number; totalBytes: number } | null {
+interface ZipCentralStats {
+  entries: number
+  totalBytes: number
+  symlinkEntry?: string
+  specialEntry?: string
+}
+
+function inspectZipCentralDirectory(zipPath: string): ZipCentralStats | null {
   let fd: number | undefined
   try {
     fd = openSync(zipPath, 'r')
@@ -121,20 +127,42 @@ function inspectZipCentralDirectory(
     let pos = 0
     let count = 0
     let totalBytes = 0
+    let symlinkEntry: string | undefined
+    let specialEntry: string | undefined
     while (pos + 46 <= cd.length && cd.readUInt32LE(pos) === 0x02014b50) {
       const nameLen = cd.readUInt16LE(pos + 28)
       const extraLen = cd.readUInt16LE(pos + 30)
       const commentLen = cd.readUInt16LE(pos + 32)
       const uncompressed = cd.readUInt32LE(pos + 24)
       if (uncompressed === 0xffffffff) return null
+      // Reject POSIX symlink / device entries up front: unzip honours the
+      // Unix mode bits, while PowerShell/Expand-Archive silently writes them
+      // as plain files. Rejecting regardless of platform keeps behaviour
+      // identical and blocks symlink escapes before extraction.
+      const unixType = (cd.readUInt32LE(pos + 38) >>> 16) & 0xf000
+      if (unixType !== 0 && unixType !== 0x8000 && unixType !== 0x4000) {
+        const name = cd.subarray(pos + 46, Math.min(cd.length, pos + 46 + nameLen)).toString('utf8')
+        if (unixType === 0xa000) symlinkEntry ??= name
+        else specialEntry ??= name
+      }
       totalBytes += uncompressed
       count += 1
       if (totalBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
-        return { entries: Math.max(entries, count), totalBytes }
+        return {
+          entries: Math.max(entries, count),
+          totalBytes,
+          symlinkEntry,
+          specialEntry
+        }
       }
       pos += 46 + nameLen + extraLen + commentLen
     }
-    return { entries: Math.max(entries, count), totalBytes }
+    return {
+      entries: Math.max(entries, count),
+      totalBytes,
+      symlinkEntry,
+      specialEntry
+    }
   } catch {
     return null
   } finally {
@@ -159,6 +187,14 @@ export async function assertZipSafe(zipPath: string): Promise<void> {
   }
   const stats = inspectZipCentralDirectory(zipPath)
   if (stats) {
+    if (stats.symlinkEntry !== undefined) {
+      throw new Error(`Zip-slip blocked (symlink entry: ${stats.symlinkEntry.slice(0, 120)})`)
+    }
+    if (stats.specialEntry !== undefined) {
+      throw new Error(
+        `Zip-slip blocked (unsupported special entry: ${stats.specialEntry.slice(0, 120)})`
+      )
+    }
     if (stats.entries > MAX_ZIP_ENTRIES) {
       throw new Error(`Zip-slip blocked (too many entries: ${stats.entries})`)
     }
@@ -303,12 +339,15 @@ export async function safeUnzip(zipPath: string, destDir: string): Promise<void>
   const staging = mkdtempSync(join(parent, `.${basename(dest)}.unzip-`))
   try {
     if (process.platform === 'win32') {
-      // PowerShell 5.1 binds `$true` to ZipFile.ExtractToDirectory's
-      // Encoding entryNameEncoding overload, not the bool overwrite one.
-      // Use Expand-Archive -Force (unambiguous) instead of the 3-arg .NET call.
+      // Extract with the .NET ZipFile API directly. The Expand-Archive cmdlet
+      // wraps this anyway but can surface failures as non-terminating errors
+      // (exit code 0, empty staging); ErrorActionPreference=Stop plus the
+      // 2-arg overload (staging is always fresh/empty) avoids both that and
+      // PowerShell 5.1's 3-arg overload binding `$true` to Encoding.
       const ps = [
+        "$ErrorActionPreference='Stop'",
         'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-        `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${staging.replace(/'/g, "''")}' -Force`
+        `[System.IO.Compression.ZipFile]::ExtractToDirectory('${zipPath.replace(/'/g, "''")}', '${staging.replace(/'/g, "''")}')`
       ].join(';')
       await execFileAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], EXEC)
     } else {
